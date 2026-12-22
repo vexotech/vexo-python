@@ -1,6 +1,8 @@
 """Send server-side events and identifies to Vexo. Standard library only."""
 
 import atexit
+import functools
+import importlib
 import json
 import logging
 import multiprocessing
@@ -29,6 +31,9 @@ MAX_BACKOFF_SECONDS = 30.0
 # After aborting the worker's request at the shutdown deadline, how long shutdown() waits for it to report the batch.
 ABORT_GRACE_SECONDS = 0.5
 SHUT_DOWN = "vexo: the client is shut down; message dropped"
+# The packages whose child processes end with os._exit, so the exit send runs as one of their finalizers.
+MULTIPROCESSING_PACKAGES = ("multiprocessing",)
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 log = logging.getLogger("vexo")
 
@@ -72,12 +77,22 @@ class Vexo:
         # exists when multiprocessing starts the child: inherited through fork, or created while a forkserver child
         # imports the main module. This call adds one for a client created after that, as in a Pool initializer. A
         # spawn child ends with sys.exit, so its atexit hook shuts the client down in any case.
-        if multiprocessing.parent_process() is not None:
-            _shutdown_at_exit(self)
-        multiprocessing.util.register_after_fork(self, _shutdown_at_exit)
+        self._exit_sends = set()
+        self._register_exit_sends()
         if hasattr(os, "register_at_fork"):
             # A forked child gets its own thread and locks; the parent keeps sending what it queued before the fork.
             os.register_at_fork(after_in_child=self._reset_state)
+
+    def _register_exit_sends(self):
+        """Register the exit send with each multiprocessing package that's imported, once per package."""
+        for name in MULTIPROCESSING_PACKAGES:
+            if name in self._exit_sends or name not in sys.modules:
+                continue
+            self._exit_sends.add(name)
+            package, util = sys.modules[name], importlib.import_module(name + ".util")
+            if package.parent_process() is not None:
+                _shutdown_at_exit(self, util)
+            util.register_after_fork(self, functools.partial(_shutdown_at_exit, util=util))
 
     def capture(self, distinct_id, event, properties=None, timestamp=None, message_id=None):
         """Queue an event. `timestamp` (datetime, ISO 8601 string or epoch ms) defaults to now.
@@ -260,8 +275,7 @@ class Vexo:
             try:
                 result = self._post(batch, deadline)
             except urllib.error.HTTPError as error:
-                with error:
-                    detail = error.read().decode("utf-8", "replace")
+                detail = _error_body(error)
                 retryable = error.code == 429 or error.code >= 500
                 if not retryable or attempt >= max_retries or self._remaining(deadline) <= 0:
                     if retryable:
@@ -358,7 +372,7 @@ def _reason(error):
         return type(error).__name__
 
 
-def _shutdown_at_exit(client):
+def _shutdown_at_exit(client, util):
     """Send the client's queue when this process exits.
 
     A multiprocessing finalizer runs when a multiprocessing child process, such as a Pool worker, ends normally, even
@@ -368,7 +382,7 @@ def _shutdown_at_exit(client):
     Priority 100 is above every multiprocessing finalizer (the highest is 15), so it runs before the ones that close a
     Queue or a Manager proxy (10), which on_error may write to.
     """
-    multiprocessing.util.Finalize(None, _shutdown_and_flush, args=(client,), exitpriority=100)
+    util.Finalize(None, _shutdown_and_flush, args=(client,), exitpriority=100)
 
 
 def _shutdown_and_flush(client):
@@ -394,13 +408,23 @@ def _timestamp(timestamp):
     """Epoch milliseconds as an int; an ISO 8601 string is passed through."""
     if timestamp is None:
         return int(time.time() * 1000)
-    if isinstance(timestamp, datetime):
-        return int(_utc(timestamp).timestamp() * 1000)
     if isinstance(timestamp, date):
-        return int(datetime(timestamp.year, timestamp.month, timestamp.day, tzinfo=timezone.utc).timestamp() * 1000)
+        return _epoch_ms(timestamp)
     if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
         return int(timestamp)
     return timestamp
+
+
+def _epoch_ms(value):
+    """Epoch milliseconds of a date or datetime."""
+    if not isinstance(value, datetime):
+        value = datetime(value.year, value.month, value.day)
+    return int(_utc(value).timestamp() * 1000)
+
+
+def _iso(value):
+    """A datetime as "2026-11-07T12:00:00.000Z"."""
+    return _utc(value).replace(tzinfo=None).isoformat(timespec="milliseconds") + "Z"
 
 
 def _utc(value):
@@ -415,12 +439,18 @@ def _json_value(value):
     else (a date, a UUID) str(value).
     """
     if isinstance(value, datetime):
-        return _utc(value).replace(tzinfo=None).isoformat(timespec="milliseconds") + "Z"
+        return _iso(value)
     if isinstance(value, Decimal):
         if not value.is_finite():
             raise ValueError("%s can't be sent as a JSON number" % value)
         return format(value, "f")
     return str(value)
+
+
+def _error_body(error):
+    """The body of an HTTP error response."""
+    with error:
+        return error.read().decode("utf-8", "replace")
 
 
 def _response_data(body):
