@@ -209,25 +209,29 @@ class Vexo:
             if not self._closed:
                 self.flush()
 
-    def _drain(self):
-        while True:
-            if self._remaining() <= 0:
-                self._drop_queue()
+    # Send the queue, or its first `limit` messages, until `deadline` (by default shutdown()'s), then drop the rest.
+    def _drain(self, deadline=None, limit=None):
+        while limit is None or limit > 0:
+            if self._remaining(deadline) <= 0:
+                self._drop_queue(limit)
                 return
-            batch = self._next_batch()
+            batch = self._next_batch(limit)
             if not batch:
                 return
+            if limit is not None:
+                limit -= len(batch)
             try:
-                self._send(batch)
+                self._send(batch, deadline)
             except Exception as error:  # noqa: BLE001 -- every send failure is reported, never raised
                 error.batch = [message for message, _, _ in batch]
                 self.on_error(error)
 
-    # Up to flush_at messages that fit in one request body.
-    def _next_batch(self):
+    # Up to flush_at messages, and up to `limit`, that fit in one request body.
+    def _next_batch(self, limit=None):
         with self._lock:
             size, count = BATCH_ENVELOPE_BYTES, 0
-            while count < len(self._queue) and count < self.flush_at \
+            available = min(len(self._queue), self.flush_at, self.flush_at if limit is None else limit)
+            while count < available \
                     and size + self._queue[count][2] + count <= MAX_BODY_BYTES:
                 size += self._queue[count][2]
                 count += 1
@@ -235,10 +239,10 @@ class Vexo:
             del self._queue[:count]
         return batch
 
-    def _drop_queue(self):
+    def _drop_queue(self, limit=None):
         with self._lock:
-            dropped = self._queue[:]
-            del self._queue[:]
+            dropped = self._queue[:limit]
+            del self._queue[:limit]
         if dropped:
             error = VexoError("vexo: shutdown deadline reached; %d message(s) dropped" % len(dropped))
             error.batch = [message for message, _, _ in dropped]
@@ -246,50 +250,50 @@ class Vexo:
 
     # POST /v1/batch. Network errors, 429 and 5xx are retried with exponential backoff (or the server's Retry-After);
     # messages the server reports as failed are sent again the same way. Dropped messages are reported, not retried.
-    def _send(self, batch):
+    def _send(self, batch, deadline=None):
         max_retries = 0 if self._circuit_open else self.max_retries
         attempt = 0
         while True:
-            if attempt and self._remaining() <= 0:
+            if attempt and self._remaining(deadline) <= 0:
                 raise VexoError("vexo: shutdown deadline reached before the batch was sent")
             try:
-                result = self._post(batch)
+                result = self._post(batch, deadline)
             except urllib.error.HTTPError as error:
                 with error:
                     detail = error.read().decode("utf-8", "replace")
                 retryable = error.code == 429 or error.code >= 500
-                if not retryable or attempt >= max_retries or self._remaining() <= 0:
+                if not retryable or attempt >= max_retries or self._remaining(deadline) <= 0:
                     if retryable:
                         self._circuit_open = True
                     raise VexoError("vexo: batch rejected with HTTP %d: %s" % (error.code, detail), status=error.code) from None
                 wait = _retry_after(error)
-                self._sleep(_backoff(attempt) if wait is None else wait)
+                self._sleep(_backoff(attempt) if wait is None else wait, deadline)
             except (urllib.error.URLError, OSError):
-                if attempt >= max_retries or self._remaining() <= 0:
+                if attempt >= max_retries or self._remaining(deadline) <= 0:
                     self._circuit_open = True
                     raise
-                self._sleep(_backoff(attempt))
+                self._sleep(_backoff(attempt), deadline)
             else:
                 self._circuit_open = False
                 self._report(batch, result.get("dropped"), "the server dropped")
                 failed = [batch[f["index"]] for f in result.get("failed") or [] if f["index"] < len(batch)]
                 if not failed:
                     return
-                if attempt >= max_retries or self._remaining() <= 0:
+                if attempt >= max_retries or self._remaining(deadline) <= 0:
                     self._report(batch, result.get("failed"), "the server could not store")
                     return
                 batch = failed
-                self._sleep(_backoff(attempt))
+                self._sleep(_backoff(attempt), deadline)
             attempt += 1
 
-    def _post(self, batch):
+    def _post(self, batch, deadline=None):
         body = '{"batch":[' + ",".join(json_body for _, json_body, _ in batch) + "]}"
         request = urllib.request.Request(self.host + "/v1/batch", data=body.encode("utf-8"), method="POST", headers={
             "Content-Type": "application/json",
             "X-Api-Key": self.api_key,
             "User-Agent": "vexo-python/" + __version__,
         })
-        timeout = max(0.001, min(self.timeout, self._remaining()))
+        timeout = max(0.001, min(self.timeout, self._remaining(deadline)))
         with self._opener.open(request, timeout=timeout) as response:
             return _response_data(response.read())
 
@@ -300,11 +304,13 @@ class Vexo:
                              for r in results]
             self.on_error(error)
 
-    def _remaining(self):
-        return float("inf") if self._deadline is None else max(0.0, self._deadline - time.monotonic())
+    # Seconds left until `deadline`, by default shutdown()'s.
+    def _remaining(self, deadline=None):
+        deadline = self._deadline if deadline is None else deadline
+        return float("inf") if deadline is None else max(0.0, deadline - time.monotonic())
 
-    def _sleep(self, seconds):
-        self._interrupt.wait(min(seconds, self._remaining()))
+    def _sleep(self, seconds, deadline=None):
+        self._interrupt.wait(min(seconds, self._remaining(deadline)))
 
     def _track(self, connection):
         self._connection = connection
