@@ -101,8 +101,9 @@ class Vexo:
     def shutdown(self):
         """Stop the background thread and send everything queued, giving up after shutdown_timeout seconds.
 
-        What is still queued at the deadline is dropped and reported to on_error. Runs when the process exits too,
-        including a multiprocessing child process such as a Pool worker.
+        What is still queued at the deadline is dropped and reported to on_error. Runs when the process exits
+        normally too, including a multiprocessing child process such as a Pool worker that ends without being
+        terminated.
         """
         if self._deadline is None:
             self._deadline = time.monotonic() + self.shutdown_timeout
@@ -152,7 +153,7 @@ class Vexo:
             self.on_error(error)
             return
         except Exception as error:  # noqa: BLE001 -- the caller's values can raise anything; capture() never raises
-            self.on_error(VexoError("vexo: message dropped, it can't be sent as JSON: %s" % error))
+            self.on_error(VexoError("vexo: message dropped, it can't be converted to JSON: %s" % error))
             return
         size = len(body.encode("utf-8"))
         if size + BATCH_ENVELOPE_BYTES > MAX_BODY_BYTES:
@@ -315,7 +316,8 @@ def _shutdown_at_exit(client):
     """Run client.shutdown() when this process exits.
 
     A multiprocessing finalizer runs at interpreter exit (multiprocessing registers it with atexit) and also when a
-    multiprocessing child process, such as a Pool worker, ends with os._exit, which skips atexit. It runs only in the
+    multiprocessing child process, such as a Pool worker, ends normally. Such a child doesn't run the atexit handlers it
+    inherited: it ends with os._exit, and newer Pythons also clear them at the fork. A finalizer runs only in the
     process that registered it, so each forked child registers its own.
     """
     multiprocessing.util.Finalize(None, client.shutdown, exitpriority=0)

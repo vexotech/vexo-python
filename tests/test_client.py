@@ -13,6 +13,7 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 from vexo import Vexo, VexoError
 
@@ -351,22 +352,25 @@ class VexoTest(unittest.TestCase):
             self.assertIn("message dropped", str(error))
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    @mock.patch.dict(os.environ, {"no_proxy": "*"})
     def test_a_pool_worker_sends_its_queue_when_it_exits(self):
-        # A multiprocessing child ends with os._exit, which skips atexit. maxtasksperchild=1 ends each child after
-        # one task, as a recycled worker does; flush_interval 60 leaves the event queued until then.
-        os.environ.setdefault("no_proxy", "*")
+        # A multiprocessing child doesn't run the atexit handlers it inherited. maxtasksperchild=1 ends each child
+        # after one task, as a recycled worker does; flush_interval 60 leaves the event queued until then.
         global _pool_client
         for created in ("before the fork", "in the child"):
             with self.subTest(client=created):
-                _pool_client = self.client()
+                _pool_client = self.client(flush_interval=60)
                 options = {} if created == "before the fork" else {
                     "initializer": _create_pool_client, "initargs": (self.api.host,)}
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", DeprecationWarning)
                     pool = multiprocessing.get_context("fork").Pool(1, maxtasksperchild=1, **options)
-                pool.map(_capture_in_pool, ["first", "second"])
-                pool.close()
-                pool.join()
+                try:
+                    pool.map_async(_capture_in_pool, ["first", "second"]).get(timeout=10)
+                    pool.close()
+                    pool.join()
+                finally:
+                    pool.terminate()
                 self.wait_for_requests(2, seconds=5)
                 events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
                 self.assertEqual(events, ["first", "second"])

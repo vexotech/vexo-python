@@ -31,11 +31,11 @@ vexo.capture("user@example.com", "purchase_completed", {"amount": 49.9, "currenc
 vexo.shutdown()
 ```
 
-`capture()` and `identify()` only queue the message, so they never block a request. The client calls `shutdown()` when the process exits normally (at interpreter exit) and when a `multiprocessing` child process, such as a `Pool` worker, ends. If your process is killed without a normal exit (for example, `SIGKILL`), queued messages are lost. `shutdown()` gives up after `shutdown_timeout` seconds: it aborts the request in flight and any retry wait, and reports what wasn't sent to `on_error`.
+`capture()` and `identify()` only queue the message, so they never block a request. The client calls `shutdown()` when the process exits normally (at interpreter exit) and when a `multiprocessing` child process, such as a `Pool` worker, ends normally. If your process is killed without a normal exit (for example, `SIGKILL`), queued messages are lost. `shutdown()` gives up after `shutdown_timeout` seconds: it aborts the request in flight and any retry wait, and reports what wasn't sent to `on_error`.
 
 ## Forked workers
 
-You can create the client before your server forks workers. Each child process starts its own sending thread and sends what it queued when it exits, and the parent sends only what it queued itself. That covers gunicorn workers and `multiprocessing` children, including a `Pool` worker that `maxtasksperchild` replaces.
+You can create the client before your server forks workers. Each child process starts its own sending thread and sends what it queued when it exits normally, and the parent sends only what it queued itself. That covers gunicorn workers and `multiprocessing` children, including a `Pool` worker that `maxtasksperchild` replaces or that ends after `close()` and `join()`. `Pool.terminate()`, which leaving a `with Pool() as pool:` block also calls, stops the workers with `SIGTERM`, so what they still queue is lost: call `vexo.flush()` at the end of each task instead.
 
 Celery's prefork pool ends a child process without running exit hooks, for example when `--max-tasks-per-child` replaces it, when the pool shrinks, or at a warm shutdown. Shut the client down from Celery's `worker_process_shutdown` signal, which runs in the child just before it exits:
 
