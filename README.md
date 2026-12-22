@@ -3,9 +3,9 @@
 Send events and identifies to [Vexo](https://vexo.co) from your Python backend: purchases, subscription changes, background jobs, anything your app's SDK can't see. Server events land in the same app as your mobile and web events, bill as events, and join the person who has the same distinct id.
 
 - Zero runtime dependencies (Python 3.8 or later; `urllib` and `threading` from the standard library).
-- Batches messages on a background thread, flushes on size and on an interval, and flushes at interpreter exit within a deadline.
+- Batches messages on a background thread, flushes on size and on an interval, and flushes when the process exits, within a deadline.
 - Retries network errors, `429`, and `5xx` responses (and the messages the API reports as `failed`) with exponential backoff, and honors `Retry-After`.
-- Keeps each request under the API's 5 MB body limit, and is safe to create before a fork (gunicorn `--preload`, Celery prefork).
+- Keeps each request under the API's 5 MB body limit, and is safe to create before a fork (gunicorn `--preload`, `multiprocessing`, Celery prefork).
 
 ## Install
 
@@ -27,13 +27,29 @@ vexo.identify("user@example.com", {"plan": "pro", "company": "Acme"})
 # Record an event.
 vexo.capture("user@example.com", "purchase_completed", {"amount": 49.9, "currency": "USD"})
 
-# Optional: send everything still queued now. It also runs at interpreter exit.
+# Optional: send everything still queued now. It also runs when the process exits.
 vexo.shutdown()
 ```
 
-`capture()` and `identify()` only queue the message, so they never block a request. The client registers `shutdown()` with `atexit`; if your process is killed without a normal exit (for example, `SIGKILL`), queued messages are lost. `shutdown()` gives up after `shutdown_timeout` seconds: it aborts the request in flight and any retry wait, and reports what wasn't sent to `on_error`.
+`capture()` and `identify()` only queue the message, so they never block a request. The client calls `shutdown()` when the process exits normally (at interpreter exit), and sends its queue when a `multiprocessing` child process, such as a `Pool` worker, ends normally (see [Forked workers](#forked-workers)). If your process is killed without a normal exit (for example, `SIGKILL`), queued messages are lost. `shutdown()` gives up after `shutdown_timeout` seconds: it aborts the request in flight and any retry wait, and reports what wasn't sent to `on_error`.
 
 Copy your app's API key from the app's [settings](https://docs.vexo.co/settings/app-settings/app-general-information) in the Vexo dashboard. It's the same key your app SDK uses, so it isn't a secret; see [Security](https://docs.vexo.co/server-side/capture#security).
+
+## Forked workers
+
+You can create the client before your server forks workers. Each child process starts its own sending thread and sends what it queued when it exits normally, and the parent sends only what it queued itself. That covers gunicorn workers and `multiprocessing` children, including a `Pool` worker that `maxtasksperchild` replaces or that ends after `close()` and `join()`. On Python 3.12 and earlier, a `multiprocessing` child started with `fork` or `forkserver` sends its queue as soon as its target returns (for a `Pool` worker, when the pool recycles it or after `close()`), before the child's other threads finish. What those threads capture after that is sent on the flush interval, but what they still have queued when the child exits is lost: join such threads before the target returns. That send gives up after `shutdown_timeout` seconds without aborting a batch that's being sent on the flush interval, so if one is still in flight then, what it leaves unsent is lost without a report to `on_error`. `Pool.terminate()` stops the workers with `SIGTERM`, so what they still queue is lost: call `vexo.flush()` at the end of each task instead. Leaving a `with Pool() as pool:` block calls `terminate()`, and so does `multiprocessing` for a pool that isn't joined when the parent exits or when the pool is garbage-collected, so call `close()` and then `join()`. A worker that ends normally waits for its send, up to `shutdown_timeout`, before the pool can replace it, so with an unreachable API a lower `shutdown_timeout` keeps the pool from running short of workers. A `concurrent.futures.ProcessPoolExecutor` with `max_tasks_per_child` delivers no other results, and queues no new tasks, while it waits for a worker that it replaces.
+
+Celery's prefork pool ends a child process without running exit hooks, for example when `--max-tasks-per-child` replaces it, when the pool shrinks, or at a warm shutdown. Shut the client down from Celery's `worker_process_shutdown` signal, which runs in the child just before it exits:
+
+```python
+from celery.signals import worker_process_shutdown
+
+@worker_process_shutdown.connect
+def shutdown_vexo(**kwargs):
+    vexo.shutdown()
+```
+
+Celery doesn't guarantee that the signal runs, so to send each task's events as soon as the task ends, call `vexo.flush()` at the end of the task instead.
 
 ## Serverless functions
 
@@ -88,7 +104,7 @@ Stops the background thread and sends everything queued, for up to `shutdown_tim
 
 The client never raises from `capture()` or `identify()`. Failures go to `on_error`:
 
-- Values that JSON can't encode are sent as strings, in the form every Vexo SDK uses: a `datetime` as an ISO 8601 string in UTC, such as `2026-11-07T12:00:00.000Z` (a naive one is read as UTC), a `date` as `2026-11-07`, a `Decimal` in plain decimal notation with all its digits (`"0.00000015"`, never `"1.5E-7"`), and a `UUID` as `str()` gives it. A message that still can't be serialized (for example, a circular reference, or a `NaN` or infinite float or `Decimal`, which the API rejects) or that is over 5 MB is dropped when you queue it; the rest of the queue is unaffected.
+- Values that JSON can't encode are sent as strings, in the form every Vexo SDK uses: a `datetime` as an ISO 8601 string in UTC, such as `2026-11-07T12:00:00.000Z` (a naive one is read as UTC), a `date` as `2026-11-07`, a `Decimal` in plain decimal notation with all its digits (`"0.00000015"`, never `"1.5E-7"`), and a `UUID` as `str()` gives it. A message that still can't be serialized (for example, a circular reference, or a `NaN` or infinite float or `Decimal`, which the API rejects) or that is over 5 MB is dropped when you queue it; the rest of the queue is unaffected. The same happens to a message whose `timestamp` isn't a time that can be sent as epoch milliseconds (a `NaN` or infinite `float` or `Decimal`, pandas `NaT`, or a `datetime` outside the range of years 1 to 9999 in UTC), or that has an argument that raises when the SDK truth-tests it or converts it with `str()`, or a value in `properties` or `traits` whose `str()` raises; it arrives as a `VexoError` without `batch`.
 - A batch that still fails after the retries, or that the API rejects with a `4xx`, arrives as an exception with `batch` (the messages it held); a `VexoError` also carries `status`. After that, the next batches get a single attempt until a request succeeds, so an unreachable API doesn't hold up your process.
 - A message the API dropped (for example, properties over 64 KB) arrives as a `VexoError` with `dropped`, a list of `{"message", "reason"}`. Messages the API reports as `failed` are retried, and reported the same way if they still fail.
 - Messages still queued at the shutdown deadline arrive as one `VexoError` with `batch`.

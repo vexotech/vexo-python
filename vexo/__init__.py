@@ -3,9 +3,12 @@
 import atexit
 import json
 import logging
+import multiprocessing
+import multiprocessing.util
 import os
 import random
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -15,7 +18,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 __all__ = ["Vexo", "VexoError"]
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 DEFAULT_HOST = "https://api.vexo.co"
 # The server rejects a batch of more than 500 messages or a body over 5 MB.
@@ -25,6 +28,7 @@ BATCH_ENVELOPE_BYTES = len('{"batch":[]}')
 MAX_BACKOFF_SECONDS = 30.0
 # After aborting the worker's request at the shutdown deadline, how long shutdown() waits for it to report the batch.
 ABORT_GRACE_SECONDS = 0.5
+SHUT_DOWN = "vexo: the client is shut down; message dropped"
 
 log = logging.getLogger("vexo")
 
@@ -60,10 +64,19 @@ class Vexo:
         # Hands each connection to the client, so that shutdown() can abort the request in flight.
         self._opener = urllib.request.build_opener(_TrackedHTTPHandler(self._track), _TrackedHTTPSHandler(self._track))
         self._reset_state()
+        # atexit shuts the client down at exit in the usual order: before the exit hooks registered earlier, such as
+        # one that closes what on_error writes to. A forked child (gunicorn) that ends with sys.exit runs it too.
         atexit.register(self.shutdown)
+        # A multiprocessing child process started with fork or forkserver doesn't run the atexit hooks it inherits,
+        # and before Python 3.13 it runs none, so a finalizer covers it. register_after_fork adds one for a client that
+        # exists when multiprocessing starts the child: inherited through fork, or created while a forkserver child
+        # imports the main module. This call adds one for a client created after that, as in a Pool initializer. A
+        # spawn child ends with sys.exit, so its atexit hook shuts the client down in any case.
+        if multiprocessing.parent_process() is not None:
+            _shutdown_at_exit(self)
+        multiprocessing.util.register_after_fork(self, _shutdown_at_exit)
         if hasattr(os, "register_at_fork"):
-            # A forked worker (gunicorn --preload, Celery prefork) gets its own thread and locks; the parent keeps
-            # sending what it queued before the fork.
+            # A forked child gets its own thread and locks; the parent keeps sending what it queued before the fork.
             os.register_at_fork(after_in_child=self._reset_state)
 
     def capture(self, distinct_id, event, properties=None, timestamp=None, message_id=None):
@@ -71,23 +84,25 @@ class Vexo:
 
         `message_id` defaults to a random UUID; pass your own (an order ID, say) to dedupe across your own retries.
         """
-        if not distinct_id or not event:
-            self.on_error(VexoError("vexo: capture needs a distinct_id and an event"))
-            return
-        self._enqueue({
-            "type": "capture",
-            "distinctId": str(distinct_id),
-            "event": str(event),
-            "properties": properties or {},
-            "timestamp": _timestamp(timestamp),
-        }, message_id)
+        def message():
+            if not distinct_id or not event:
+                raise VexoError("vexo: capture needs a distinct_id and an event")
+            return {
+                "type": "capture",
+                "distinctId": str(distinct_id),
+                "event": str(event),
+                "properties": properties or {},
+                "timestamp": _timestamp(timestamp),
+            }
+        self._enqueue(message, message_id)
 
     def identify(self, distinct_id, traits=None):
         """Queue an identify: merges `traits` into the person with this distinct id."""
-        if not distinct_id:
-            self.on_error(VexoError("vexo: identify needs a distinct_id"))
-            return
-        self._enqueue({"type": "identify", "distinctId": str(distinct_id), "traits": traits or {}})
+        def message():
+            if not distinct_id:
+                raise VexoError("vexo: identify needs a distinct_id")
+            return {"type": "identify", "distinctId": str(distinct_id), "traits": traits or {}}
+        self._enqueue(message)
 
     def flush(self):
         """Send everything queued, blocking until the queue is empty. Send failures go to on_error."""
@@ -97,7 +112,10 @@ class Vexo:
     def shutdown(self):
         """Stop the background thread and send everything queued, giving up after shutdown_timeout seconds.
 
-        What is still queued at the deadline is dropped and reported to on_error. Runs at interpreter exit too.
+        What is still queued at the deadline is dropped and reported to on_error. Runs when the process exits
+        normally too, including a multiprocessing child process such as a Pool worker that ends without being
+        terminated. Before Python 3.13, a child started with fork or forkserver runs its exit send while its other
+        threads may still capture, so it sends only what's queued then and doesn't close the client.
         """
         if self._deadline is None:
             self._deadline = time.monotonic() + self.shutdown_timeout
@@ -127,28 +145,58 @@ class Vexo:
         if not self._closed:
             self._worker.start()
 
-    def _enqueue(self, message, message_id=None):
+    def _send_queue_by_deadline(self):
+        """Send what's queued now, giving up after shutdown_timeout seconds like shutdown(), but keep the client open.
+
+        What other threads queue meanwhile is left for the worker. So are the worker's batch and the queue when the
+        worker is still sending at the deadline: nothing is aborted or reported then.
+        """
+        deadline = time.monotonic() + self.shutdown_timeout
+        if self._send_lock.acquire(timeout=self._remaining(deadline)):
+            try:
+                with self._lock:
+                    queued = len(self._queue)
+                self._drain(deadline, queued)
+            finally:
+                self._send_lock.release()
+
+    def _enqueue(self, build, message_id=None):
+        """Queue the message that build() returns. Never raises: a message that is invalid, or that holds a value
+        that can't be converted, is dropped and reported to on_error."""
         if self._closed:
-            self.on_error(VexoError("vexo: the client is shut down; message dropped"))
+            self.on_error(VexoError(SHUT_DOWN))
             return
-        message["messageId"] = str(message_id or uuid.uuid4())
+        try:
+            message = build()
+            message["messageId"] = str(message_id or uuid.uuid4())
+        except VexoError as error:
+            self.on_error(error)
+            return
+        except Exception as error:  # noqa: BLE001 -- the caller's values can raise anything; capture() never raises
+            self.on_error(VexoError("vexo: message dropped, it can't be read or converted: %s" % _reason(error)))
+            return
         try:
             # allow_nan=False: the API rejects NaN and Infinity, so such a message is dropped here instead of failing
             # its whole batch with a 400.
             body = json.dumps(message, default=_json_value, separators=(",", ":"), allow_nan=False)
-        except (TypeError, ValueError) as error:
-            self.on_error(VexoError("vexo: message dropped, it can't be sent as JSON: %s" % error))
+        except Exception as error:  # noqa: BLE001 -- str() of a value, or a value nested too deeply, can raise anything
+            self.on_error(VexoError("vexo: message dropped, it can't be sent as JSON: %s" % _reason(error)))
             return
         size = len(body.encode("utf-8"))
         if size + BATCH_ENVELOPE_BYTES > MAX_BODY_BYTES:
             self.on_error(VexoError("vexo: message dropped, it is larger than 5 MB"))
             return
         with self._lock:
+            # shutdown() sets _closed before it sends the queue, which it takes under this lock, so a message that
+            # shutdown() overtook while this one was being built is reported here, not left in a queue nothing sends.
+            closed = self._closed
             full = len(self._queue) >= self.max_queue_size
-            if not full:
+            if not closed and not full:
                 self._queue.append((message, body, size))
             ready = len(self._queue) >= self.flush_at
-        if full:
+        if closed:
+            self.on_error(VexoError(SHUT_DOWN))
+        elif full:
             self.on_error(VexoError("vexo: the queue is full; message dropped"))
         elif ready:
             self._wake.set()
@@ -162,25 +210,29 @@ class Vexo:
             if not self._closed:
                 self.flush()
 
-    def _drain(self):
-        while True:
-            if self._remaining() <= 0:
-                self._drop_queue()
+    # Send the queue, or its first `limit` messages, until `deadline` (by default shutdown()'s), then drop the rest.
+    def _drain(self, deadline=None, limit=None):
+        while limit is None or limit > 0:
+            if self._remaining(deadline) <= 0:
+                self._drop_queue(limit)
                 return
-            batch = self._next_batch()
+            batch = self._next_batch(limit)
             if not batch:
                 return
+            if limit is not None:
+                limit -= len(batch)
             try:
-                self._send(batch)
+                self._send(batch, deadline)
             except Exception as error:  # noqa: BLE001 -- every send failure is reported, never raised
                 error.batch = [message for message, _, _ in batch]
                 self.on_error(error)
 
-    # Up to flush_at messages that fit in one request body.
-    def _next_batch(self):
+    # Up to flush_at messages, and up to `limit`, that fit in one request body.
+    def _next_batch(self, limit=None):
         with self._lock:
             size, count = BATCH_ENVELOPE_BYTES, 0
-            while count < len(self._queue) and count < self.flush_at \
+            available = min(len(self._queue), self.flush_at, self.flush_at if limit is None else limit)
+            while count < available \
                     and size + self._queue[count][2] + count <= MAX_BODY_BYTES:
                 size += self._queue[count][2]
                 count += 1
@@ -188,10 +240,10 @@ class Vexo:
             del self._queue[:count]
         return batch
 
-    def _drop_queue(self):
+    def _drop_queue(self, limit=None):
         with self._lock:
-            dropped = self._queue[:]
-            del self._queue[:]
+            dropped = self._queue[:limit]
+            del self._queue[:limit]
         if dropped:
             error = VexoError("vexo: shutdown deadline reached; %d message(s) dropped" % len(dropped))
             error.batch = [message for message, _, _ in dropped]
@@ -199,50 +251,50 @@ class Vexo:
 
     # POST /v1/batch. Network errors, 429 and 5xx are retried with exponential backoff (or the server's Retry-After);
     # messages the server reports as failed are sent again the same way. Dropped messages are reported, not retried.
-    def _send(self, batch):
+    def _send(self, batch, deadline=None):
         max_retries = 0 if self._circuit_open else self.max_retries
         attempt = 0
         while True:
-            if attempt and self._remaining() <= 0:
+            if attempt and self._remaining(deadline) <= 0:
                 raise VexoError("vexo: shutdown deadline reached before the batch was sent")
             try:
-                result = self._post(batch)
+                result = self._post(batch, deadline)
             except urllib.error.HTTPError as error:
                 with error:
                     detail = error.read().decode("utf-8", "replace")
                 retryable = error.code == 429 or error.code >= 500
-                if not retryable or attempt >= max_retries or self._remaining() <= 0:
+                if not retryable or attempt >= max_retries or self._remaining(deadline) <= 0:
                     if retryable:
                         self._circuit_open = True
                     raise VexoError("vexo: batch rejected with HTTP %d: %s" % (error.code, detail), status=error.code) from None
                 wait = _retry_after(error)
-                self._sleep(_backoff(attempt) if wait is None else wait)
+                self._sleep(_backoff(attempt) if wait is None else wait, deadline)
             except (urllib.error.URLError, OSError):
-                if attempt >= max_retries or self._remaining() <= 0:
+                if attempt >= max_retries or self._remaining(deadline) <= 0:
                     self._circuit_open = True
                     raise
-                self._sleep(_backoff(attempt))
+                self._sleep(_backoff(attempt), deadline)
             else:
                 self._circuit_open = False
                 self._report(batch, result.get("dropped"), "the server dropped")
                 failed = [batch[f["index"]] for f in result.get("failed") or [] if f["index"] < len(batch)]
                 if not failed:
                     return
-                if attempt >= max_retries or self._remaining() <= 0:
+                if attempt >= max_retries or self._remaining(deadline) <= 0:
                     self._report(batch, result.get("failed"), "the server could not store")
                     return
                 batch = failed
-                self._sleep(_backoff(attempt))
+                self._sleep(_backoff(attempt), deadline)
             attempt += 1
 
-    def _post(self, batch):
+    def _post(self, batch, deadline=None):
         body = '{"batch":[' + ",".join(json_body for _, json_body, _ in batch) + "]}"
         request = urllib.request.Request(self.host + "/v1/batch", data=body.encode("utf-8"), method="POST", headers={
             "Content-Type": "application/json",
             "X-Api-Key": self.api_key,
             "User-Agent": "vexo-python/" + __version__,
         })
-        timeout = max(0.001, min(self.timeout, self._remaining()))
+        timeout = max(0.001, min(self.timeout, self._remaining(deadline)))
         with self._opener.open(request, timeout=timeout) as response:
             return _response_data(response.read())
 
@@ -253,11 +305,13 @@ class Vexo:
                              for r in results]
             self.on_error(error)
 
-    def _remaining(self):
-        return float("inf") if self._deadline is None else max(0.0, self._deadline - time.monotonic())
+    # Seconds left until `deadline`, by default shutdown()'s.
+    def _remaining(self, deadline=None):
+        deadline = self._deadline if deadline is None else deadline
+        return float("inf") if deadline is None else max(0.0, deadline - time.monotonic())
 
-    def _sleep(self, seconds):
-        self._interrupt.wait(min(seconds, self._remaining()))
+    def _sleep(self, seconds, deadline=None):
+        self._interrupt.wait(min(seconds, self._remaining(deadline)))
 
     def _track(self, connection):
         self._connection = connection
@@ -294,6 +348,46 @@ class _TrackedHTTPHandler(_TrackConnections, urllib.request.HTTPHandler):
 
 class _TrackedHTTPSHandler(_TrackConnections, urllib.request.HTTPSHandler):
     pass
+
+
+def _reason(error):
+    """str(error), or its type's name when str() raises, as it can for an exception that holds the caller's value."""
+    try:
+        return str(error)
+    except Exception:  # noqa: BLE001 -- a value's str() can raise anything
+        return type(error).__name__
+
+
+def _shutdown_at_exit(client):
+    """Send the client's queue when this process exits.
+
+    A multiprocessing finalizer runs when a multiprocessing child process, such as a Pool worker, ends normally, even
+    one started with fork or forkserver, which ends with os._exit. A finalizer runs only in the process that
+    registered it.
+
+    Priority 100 is above every multiprocessing finalizer (the highest is 15), so it runs before the ones that close a
+    Queue or a Manager proxy (10), which on_error may write to.
+    """
+    multiprocessing.util.Finalize(None, _shutdown_and_flush, args=(client,), exitpriority=100)
+
+
+def _shutdown_and_flush(client):
+    # From Python 3.13, a fork or forkserver child flushes stdout and stderr before its exit finalizers run, then
+    # calls os._exit, so flush what on_error printed.
+    try:
+        if threading.main_thread().is_alive():
+            # Before Python 3.13, multiprocessing runs this as soon as the child's target returns, before the child's
+            # other threads finish, so send only what's queued now and leave the client open: what they capture is
+            # sent on the flush interval, as in 0.1.0.
+            client._send_queue_by_deadline()
+        else:
+            client.shutdown()
+    finally:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
 
 
 def _timestamp(timestamp):
