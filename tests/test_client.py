@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from vexo import Vexo
+from vexo import Vexo, VexoError
 
 
 class FakeApi:
@@ -165,11 +165,16 @@ class VexoTest(unittest.TestCase):
     def test_rejects_messages_without_a_distinct_id_and_after_shutdown(self):
         vexo = self.client()
         vexo.capture("", "a")
+        vexo.identify(None)
         vexo.shutdown()
         vexo.capture("u", "late")
 
         self.assertEqual(self.api.requests, [])
-        self.assertEqual(len(self.errors), 2)
+        self.assertEqual([str(error) for error in self.errors], [
+            "vexo: capture needs a distinct_id and an event",
+            "vexo: identify needs a distinct_id",
+            "vexo: the client is shut down; message dropped",
+        ])
 
     def test_drops_messages_once_the_queue_is_full(self):
         vexo = self.client(max_queue_size=1)
@@ -300,6 +305,33 @@ class VexoTest(unittest.TestCase):
 
         self.assertEqual([m["event"] for m in self.api.requests[0]["body"]["batch"]], ["ok"])
         self.assertEqual(len(self.errors), 4)
+
+    def test_drops_a_message_it_cannot_build_instead_of_raising(self):
+        class Unprintable:
+            def __str__(self):
+                raise RuntimeError("no str()")
+
+        class Ambiguous:
+            # Like a pandas Series or a NumPy array: no single truth value.
+            def __bool__(self):
+                raise ValueError("ambiguous truth value")
+
+        vexo = self.client()
+        vexo.capture("u", "nan_time", timestamp=float("nan"))
+        vexo.capture("u", "inf_time", timestamp=float("-inf"))
+        vexo.capture("u", "out_of_range_time", timestamp=datetime(1, 1, 1, tzinfo=timezone(timedelta(hours=1))))
+        vexo.capture(Unprintable(), "unprintable_id")
+        vexo.capture("u", "unprintable_message_id", message_id=Unprintable())
+        vexo.capture("u", "ambiguous_properties", Ambiguous())
+        vexo.identify(Ambiguous())
+        vexo.capture("u", "ok")
+        vexo.flush()
+
+        self.assertEqual([m["event"] for m in self.api.requests[0]["body"]["batch"]], ["ok"])
+        self.assertEqual(len(self.errors), 7)
+        for error in self.errors:
+            self.assertIsInstance(error, VexoError)
+            self.assertIn("message dropped", str(error))
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     def test_a_forked_child_sends_from_its_own_thread(self):

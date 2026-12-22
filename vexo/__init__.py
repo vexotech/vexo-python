@@ -71,23 +71,25 @@ class Vexo:
 
         `message_id` defaults to a random UUID; pass your own (an order ID, say) to dedupe across your own retries.
         """
-        if not distinct_id or not event:
-            self.on_error(VexoError("vexo: capture needs a distinct_id and an event"))
-            return
-        self._enqueue(lambda: {
-            "type": "capture",
-            "distinctId": str(distinct_id),
-            "event": str(event),
-            "properties": properties or {},
-            "timestamp": _timestamp(timestamp),
-        }, message_id)
+        def message():
+            if not distinct_id or not event:
+                raise VexoError("vexo: capture needs a distinct_id and an event")
+            return {
+                "type": "capture",
+                "distinctId": str(distinct_id),
+                "event": str(event),
+                "properties": properties or {},
+                "timestamp": _timestamp(timestamp),
+            }
+        self._enqueue(message, message_id)
 
     def identify(self, distinct_id, traits=None):
         """Queue an identify: merges `traits` into the person with this distinct id."""
-        if not distinct_id:
-            self.on_error(VexoError("vexo: identify needs a distinct_id"))
-            return
-        self._enqueue(lambda: {"type": "identify", "distinctId": str(distinct_id), "traits": traits or {}})
+        def message():
+            if not distinct_id:
+                raise VexoError("vexo: identify needs a distinct_id")
+            return {"type": "identify", "distinctId": str(distinct_id), "traits": traits or {}}
+        self._enqueue(message)
 
     def flush(self):
         """Send everything queued, blocking until the queue is empty. Send failures go to on_error."""
@@ -128,17 +130,21 @@ class Vexo:
             self._worker.start()
 
     def _enqueue(self, build, message_id=None):
-        """Queue the message that build() returns."""
+        """Queue the message that build() returns. Never raises: a message that is invalid, or that holds a value
+        that can't be converted, is dropped and reported to on_error."""
         if self._closed:
             self.on_error(VexoError("vexo: the client is shut down; message dropped"))
             return
-        message = build()
-        message["messageId"] = str(message_id or uuid.uuid4())
         try:
+            message = build()
+            message["messageId"] = str(message_id or uuid.uuid4())
             # allow_nan=False: the API rejects NaN and Infinity, so such a message is dropped here instead of failing
             # its whole batch with a 400.
             body = json.dumps(message, default=_json_value, separators=(",", ":"), allow_nan=False)
-        except (TypeError, ValueError) as error:
+        except VexoError as error:
+            self.on_error(error)
+            return
+        except Exception as error:  # noqa: BLE001 -- the caller's values can raise anything; capture() never raises
             self.on_error(VexoError("vexo: message dropped, it can't be sent as JSON: %s" % error))
             return
         size = len(body.encode("utf-8"))
