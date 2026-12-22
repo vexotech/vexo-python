@@ -8,6 +8,7 @@ import multiprocessing.util
 import os
 import random
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -67,8 +68,9 @@ class Vexo:
         atexit.register(self.shutdown)
         # A multiprocessing child process started with fork or forkserver doesn't run the atexit hooks it inherits,
         # and before Python 3.13 it runs none, so a finalizer covers it. register_after_fork adds one for a client that
-        # exists when multiprocessing starts the child: inherited through fork, or created while a spawn or forkserver
-        # child imports the main module. This call adds one for a client created after that, as in a Pool initializer.
+        # exists when multiprocessing starts the child: inherited through fork, or created while a forkserver child
+        # imports the main module. This call adds one for a client created after that, as in a Pool initializer. A spawn
+        # child gets none; see _shutdown_at_exit.
         if multiprocessing.parent_process() is not None:
             _shutdown_at_exit(self)
         multiprocessing.util.register_after_fork(self, _shutdown_at_exit)
@@ -334,7 +336,18 @@ def _shutdown_at_exit(client):
     terminate a Pool (15), so on_error can still write to them.
     """
     if multiprocessing.get_start_method(allow_none=True) != "spawn":
-        multiprocessing.util.Finalize(None, client.shutdown, exitpriority=100)
+        multiprocessing.util.Finalize(None, _shutdown_and_flush, args=(client,), exitpriority=100)
+
+
+def _shutdown_and_flush(client):
+    # From Python 3.13, a fork or forkserver child flushes stdout and stderr before its exit finalizers run, then
+    # calls os._exit, so flush what on_error printed.
+    client.shutdown()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
 
 
 def _timestamp(timestamp):

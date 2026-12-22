@@ -414,6 +414,7 @@ class VexoTest(unittest.TestCase):
                 self.assertEqual(events, ["first", "second"])
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    @mock.patch.dict(os.environ, {"no_proxy": "*"})
     def test_a_pool_worker_reports_to_a_multiprocessing_queue_as_it_exits(self):
         # A worker's first put on a multiprocessing Queue registers a finalizer that closes the queue as the worker
         # exits; a report put after it is lost.
@@ -443,6 +444,32 @@ class VexoTest(unittest.TestCase):
         except queue.Empty:
             pass
         self.assertEqual(reports, ["task ran", "on_error"])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_what_on_error_prints_as_a_forked_child_exits_reaches_stdout(self):
+        # From Python 3.13, a fork child flushes stdout before it runs its exit finalizers, then calls os._exit.
+        script = textwrap.dedent('''
+            import multiprocessing, socket
+            from vexo import Vexo
+            closed = socket.socket()
+            closed.bind(("127.0.0.1", 0))
+            port = closed.getsockname()[1]
+            closed.close()
+            vexo = Vexo("test-key", host="http://127.0.0.1:%d" % port, max_retries=0, flush_interval=60,
+                        on_error=lambda error: print("on_error"))
+
+            def capture():
+                vexo.capture("u", "event")
+
+            if __name__ == "__main__":
+                child = multiprocessing.get_context("fork").Process(target=capture)
+                child.start()
+                child.join()
+        ''')
+        env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*")
+        result = subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=30, capture_output=True,
+                                text=True)
+        self.assertEqual(result.stdout.splitlines(), ["on_error"])
 
     @unittest.skipUnless("forkserver" in multiprocessing.get_all_start_methods(), "needs forkserver")
     def test_a_forkserver_pool_worker_sends_its_queue_when_it_exits(self):
