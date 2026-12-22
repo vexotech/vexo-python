@@ -74,7 +74,7 @@ class Vexo:
         if not distinct_id or not event:
             self.on_error(VexoError("vexo: capture needs a distinct_id and an event"))
             return
-        self._enqueue({
+        self._enqueue(lambda: {
             "type": "capture",
             "distinctId": str(distinct_id),
             "event": str(event),
@@ -87,7 +87,7 @@ class Vexo:
         if not distinct_id:
             self.on_error(VexoError("vexo: identify needs a distinct_id"))
             return
-        self._enqueue({"type": "identify", "distinctId": str(distinct_id), "traits": traits or {}})
+        self._enqueue(lambda: {"type": "identify", "distinctId": str(distinct_id), "traits": traits or {}})
 
     def flush(self):
         """Send everything queued, blocking until the queue is empty. Send failures go to on_error."""
@@ -127,10 +127,12 @@ class Vexo:
         if not self._closed:
             self._worker.start()
 
-    def _enqueue(self, message, message_id=None):
+    def _enqueue(self, build, message_id=None):
+        """Queue the message that build() returns."""
         if self._closed:
             self.on_error(VexoError("vexo: the client is shut down; message dropped"))
             return
+        message = build()
         message["messageId"] = str(message_id or uuid.uuid4())
         try:
             # allow_nan=False: the API rejects NaN and Infinity, so such a message is dropped here instead of failing
