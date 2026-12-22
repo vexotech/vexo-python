@@ -2,11 +2,13 @@
 
 import atexit
 import functools
+import http.client
 import importlib
 import json
 import logging
 import multiprocessing
 import multiprocessing.util
+import numbers
 import os
 import random
 import socket
@@ -16,11 +18,11 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 __all__ = ["Vexo", "VexoError"]
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 DEFAULT_HOST = "https://api.vexo.co"
 # The server rejects a batch of more than 500 messages or a body over 5 MB.
@@ -32,7 +34,8 @@ MAX_BACKOFF_SECONDS = 30.0
 ABORT_GRACE_SECONDS = 0.5
 SHUT_DOWN = "vexo: the client is shut down; message dropped"
 # The packages whose child processes end with os._exit, so the exit send runs as one of their finalizers.
-MULTIPROCESSING_PACKAGES = ("multiprocessing",)
+# multiprocess is a copy of multiprocessing that pickles with dill (pathos uses it).
+MULTIPROCESSING_PACKAGES = ("multiprocessing", "multiprocess")
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 log = logging.getLogger("vexo")
@@ -49,6 +52,9 @@ class Vexo:
 
     def __init__(self, api_key, host=DEFAULT_HOST, flush_at=100, flush_interval=10.0, max_retries=3,
                  max_queue_size=10000, timeout=10.0, shutdown_timeout=10.0, on_error=None):
+        if isinstance(api_key, str):
+            # A key read from a file or an environment variable often ends with a newline, which no header allows.
+            api_key = api_key.strip()
         if not api_key:
             raise ValueError("vexo: an API key is required")
         self.api_key = api_key
@@ -80,8 +86,9 @@ class Vexo:
         self._exit_sends = set()
         self._register_exit_sends()
         if hasattr(os, "register_at_fork"):
-            # A forked child gets its own thread and locks; the parent keeps sending what it queued before the fork.
-            os.register_at_fork(after_in_child=self._reset_state)
+            # A package imported after the client was created gets the exit send before it forks a child. A forked
+            # child gets its own thread and locks; the parent keeps sending what it queued before the fork.
+            os.register_at_fork(before=self._register_exit_sends, after_in_child=self._reset_state)
 
     def _register_exit_sends(self):
         """Register the exit send with each multiprocessing package that's imported, once per package."""
@@ -153,7 +160,8 @@ class Vexo:
     def _reset_state(self):
         self._queue = []
         self._lock = threading.Lock()
-        self._send_lock = threading.Lock()
+        # Reentrant, because on_error runs while a batch is sent and may call flush() or shutdown().
+        self._send_lock = threading.RLock()
         self._wake = threading.Event()
         self._interrupt = threading.Event()
         self._worker = threading.Thread(target=self._run, name="vexo-flush", daemon=True)
@@ -266,6 +274,8 @@ class Vexo:
 
     # POST /v1/batch. Network errors, 429 and 5xx are retried with exponential backoff (or the server's Retry-After);
     # messages the server reports as failed are sent again the same way. Dropped messages are reported, not retried.
+    # Only a batch that uses up its retries opens the circuit (SPEC C13), not one that the deadline cuts off: an exit
+    # send on Python 3.12 and earlier leaves the client open.
     def _send(self, batch, deadline=None):
         max_retries = 0 if self._circuit_open else self.max_retries
         attempt = 0
@@ -278,14 +288,18 @@ class Vexo:
                 detail = _error_body(error)
                 retryable = error.code == 429 or error.code >= 500
                 if not retryable or attempt >= max_retries or self._remaining(deadline) <= 0:
-                    if retryable:
+                    if retryable and attempt >= max_retries:
                         self._circuit_open = True
                     raise VexoError("vexo: batch rejected with HTTP %d: %s" % (error.code, detail), status=error.code) from None
                 wait = _retry_after(error)
                 self._sleep(_backoff(attempt) if wait is None else wait, deadline)
-            except (urllib.error.URLError, OSError):
+            except (urllib.error.URLError, OSError, http.client.HTTPException):
+                # HTTPException: a 2xx whose body breaks off (IncompleteRead), so its lists of dropped and failed
+                # messages are lost. The API stores a resent capture once (SPEC A18); a resent identify merges the same
+                # traits again.
                 if attempt >= max_retries or self._remaining(deadline) <= 0:
-                    self._circuit_open = True
+                    if attempt >= max_retries:
+                        self._circuit_open = True
                     raise
                 self._sleep(_backoff(attempt), deadline)
             else:
@@ -410,21 +424,39 @@ def _timestamp(timestamp):
         return int(time.time() * 1000)
     if isinstance(timestamp, date):
         return _epoch_ms(timestamp)
-    if isinstance(timestamp, (int, float)) and not isinstance(timestamp, bool):
+    numpy_ms = _numpy_epoch_ms(timestamp)
+    if numpy_ms is not None:
+        return numpy_ms
+    # numbers.Real includes NumPy's numbers; a Decimal isn't one. int() raises for NaN or infinity.
+    if isinstance(timestamp, (numbers.Real, Decimal)) and not isinstance(timestamp, bool):
         return int(timestamp)
     return timestamp
 
 
 def _epoch_ms(value):
-    """Epoch milliseconds of a date or datetime."""
+    """Epoch milliseconds of a date or datetime, in integer arithmetic: a float timestamp can be 1 ms early."""
     if not isinstance(value, datetime):
         value = datetime(value.year, value.month, value.day)
-    return int(_utc(value).timestamp() * 1000)
+    return int((_utc(_a_time(value)) - EPOCH) // timedelta(milliseconds=1))
+
+
+def _numpy_epoch_ms(value):
+    """Epoch milliseconds of a NumPy datetime64, or None for any other value."""
+    if type(value).__module__ != "numpy" or type(value).__name__ != "datetime64":
+        return None
+    return int(_a_time(value).astype("datetime64[ms]").astype("int64"))
+
+
+def _a_time(value):
+    """value, unless it's pandas or NumPy NaT, which, like a float NaN, isn't equal to itself."""
+    if value != value:
+        raise ValueError("NaT can't be sent as a time")
+    return value
 
 
 def _iso(value):
     """A datetime as "2026-11-07T12:00:00.000Z"."""
-    return _utc(value).replace(tzinfo=None).isoformat(timespec="milliseconds") + "Z"
+    return _utc(_a_time(value)).replace(tzinfo=None).isoformat(timespec="milliseconds") + "Z"
 
 
 def _utc(value):
@@ -435,11 +467,14 @@ def _utc(value):
 def _json_value(value):
     """The JSON form of a value json.dumps can't encode, the same in every Vexo SDK (SPEC.md M11).
 
-    A datetime becomes "2026-11-07T12:00:00.000Z", a Decimal plain decimal notation with all its digits, and anything
-    else (a date, a UUID) str(value).
+    A datetime or a NumPy datetime64 becomes "2026-11-07T12:00:00.000Z", a Decimal plain decimal notation with all its
+    digits, and anything else (a date, a UUID) str(value). NaT raises ValueError.
     """
     if isinstance(value, datetime):
         return _iso(value)
+    numpy_ms = _numpy_epoch_ms(value)
+    if numpy_ms is not None:
+        return _iso(EPOCH + timedelta(milliseconds=numpy_ms))
     if isinstance(value, Decimal):
         if not value.is_finite():
             raise ValueError("%s can't be sent as a JSON number" % value)
@@ -448,9 +483,12 @@ def _json_value(value):
 
 
 def _error_body(error):
-    """The body of an HTTP error response."""
-    with error:
-        return error.read().decode("utf-8", "replace")
+    """The body of an HTTP error response, or why it's cut off: a read that fails leaves the status to decide."""
+    try:
+        with error:
+            return error.read().decode("utf-8", "replace")
+    except (OSError, http.client.HTTPException) as read_error:
+        return "(body cut off: %s)" % _reason(read_error)
 
 
 def _response_data(body):

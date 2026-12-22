@@ -1,3 +1,4 @@
+import importlib.util
 import json
 import multiprocessing
 import os
@@ -20,6 +21,13 @@ from unittest import mock
 from vexo import Vexo, VexoError
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Optional packages that some tests use; CI installs them.
+HAS_NUMPY = importlib.util.find_spec("numpy") is not None
+HAS_PANDAS = importlib.util.find_spec("pandas") is not None
+HAS_MULTIPROCESS = importlib.util.find_spec("multiprocess") is not None
+# FakeApi payloads: send the headers and part of the body, then close the connection, or stall for 2 seconds.
+BREAK_OFF = object()
+STALL = object()
 # The client a Pool task uses: inherited through fork, or created in the child by _create_pool_client.
 _pool_client = None
 
@@ -102,6 +110,18 @@ class FakeApi:
                 api.requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
                 status, headers, payload = api.responses.pop(0) if api.responses else (200, {}, None)
                 time.sleep(api.delay)
+                if payload is BREAK_OFF or payload is STALL:
+                    self.send_response(status)
+                    self.send_header("Content-Length", "100")
+                    for name, value in headers.items():
+                        self.send_header(name, value)
+                    self.end_headers()
+                    self.wfile.write(b'{"success":')
+                    self.wfile.flush()
+                    if payload is STALL:
+                        time.sleep(2)
+                    self.close_connection = True
+                    return
                 if payload is None:
                     payload = {"success": True, "code": 200, "data": {"accepted": len(body["batch"]), "dropped": []}}
                 data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
@@ -179,6 +199,137 @@ class VexoTest(unittest.TestCase):
         vexo.flush()
         self.assertEqual(len(self.api.requests), 1)
         self.assertEqual(self.errors, [])
+
+    def test_strips_whitespace_around_the_api_key(self):
+        api = FakeApi()
+        self.addCleanup(api.close)
+        self.errors = []
+        vexo = Vexo(" test-key\n", host=api.host, flush_interval=60, on_error=self.errors.append)
+        self.addCleanup(vexo.shutdown)
+        vexo.capture("u", "e")
+        vexo.flush()
+        self.assertEqual([r["headers"]["X-Api-Key"] for r in api.requests], ["test-key"])
+        self.assertEqual(self.errors, [])
+        with self.assertRaises(ValueError):
+            Vexo(" \n")
+
+    def test_sends_a_datetime_at_its_exact_millisecond(self):
+        # 1096707882.534 * 1000 is 1096707882533.9999 as a float.
+        vexo = self.client()
+        vexo.capture("u", "e", timestamp=datetime(2004, 10, 2, 9, 4, 42, 534000, tzinfo=timezone.utc))
+        vexo.flush()
+        self.assertEqual(self.api.requests[0]["body"]["batch"][0]["timestamp"], 1096707882534)
+
+    @unittest.skipUnless(HAS_NUMPY, "needs numpy")
+    def test_sends_numpy_times_as_times(self):
+        import numpy as np
+        vexo = self.client()
+        vexo.capture("u", "datetime64", {"at": np.datetime64("2026-11-07T12:00:00.123456")},
+                     timestamp=np.datetime64("2026-11-07T12:00:00.123"))
+        vexo.capture("u", "int64", timestamp=np.int64(1794052800123))
+        vexo.capture("u", "decimal", timestamp=Decimal("1794052800123"))
+        vexo.flush()
+        batch = self.api.requests[0]["body"]["batch"]
+        self.assertEqual([m["timestamp"] for m in batch], [1794052800123] * 3)
+        self.assertEqual(batch[0]["properties"], {"at": "2026-11-07T12:00:00.123Z"})
+        self.assertEqual(self.errors, [])
+
+    @unittest.skipUnless(HAS_NUMPY and HAS_PANDAS, "needs numpy and pandas")
+    def test_drops_a_message_with_a_not_a_time_value(self):
+        import numpy as np
+        import pandas as pd
+        vexo = self.client()
+        vexo.capture("u", "pandas_nat_property", {"at": pd.NaT})
+        vexo.identify("u", {"at": np.datetime64("NaT")})
+        vexo.capture("u", "pandas_nat_timestamp", timestamp=pd.NaT)
+        vexo.capture("u", "numpy_nat_timestamp", timestamp=np.datetime64("NaT"))
+        vexo.capture("u", "ok", timestamp=pd.Timestamp("2026-11-07T12:00:00.123456789"))
+        vexo.flush()
+        batch = self.api.requests[0]["body"]["batch"]
+        self.assertEqual([(m.get("event"), m["timestamp"]) for m in batch], [("ok", 1794052800123)])
+        self.assertEqual(len(self.errors), 4)
+        self.assertTrue(all(isinstance(e, VexoError) and "NaT" in str(e) for e in self.errors), self.errors)
+
+    def test_sends_a_batch_again_when_a_2xx_body_breaks_off(self):
+        vexo = self.client([(200, {}, BREAK_OFF)])
+        vexo.capture("u", "e")
+        vexo.flush()
+        self.assertEqual(len(self.api.requests), 2)
+        self.assertEqual(self.api.requests[1]["body"]["batch"][0]["messageId"],
+                         self.api.requests[0]["body"]["batch"][0]["messageId"])
+        self.assertEqual(self.errors, [])
+
+    def test_retries_a_5xx_whose_error_body_times_out(self):
+        vexo = self.client([(503, {"Retry-After": "0"}, STALL)], timeout=0.3)
+        vexo.capture("u", "e")
+        vexo.flush()
+        self.assertEqual(len(self.api.requests), 2)
+        self.assertEqual(self.errors, [])
+
+    def test_reports_a_4xx_whose_error_body_breaks_off_with_its_status(self):
+        vexo = self.client([(400, {}, BREAK_OFF)])
+        vexo.capture("u", "e")
+        vexo.flush()
+        self.assertEqual(len(self.api.requests), 1)
+        self.assertEqual([(type(e), getattr(e, "status", None)) for e in self.errors], [(VexoError, 400)])
+        self.assertIn("body cut off", str(self.errors[0]))
+
+    def test_an_on_error_that_calls_flush_does_not_deadlock(self):
+        vexo = self.client([(400, {}, None)], shutdown_timeout=1)
+        vexo.on_error = lambda error: (self.errors.append(error), vexo.flush())
+        vexo.capture("u", "e")
+        flusher = threading.Thread(target=vexo.flush, daemon=True)
+        flusher.start()
+        flusher.join(5)
+        self.assertFalse(flusher.is_alive(), "flush() deadlocked in on_error")
+        self.assertEqual([getattr(e, "status", None) for e in self.errors], [400])
+
+    def test_a_batch_that_uses_up_its_retries_on_network_errors_opens_the_circuit(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            refused = "http://127.0.0.1:%d" % probe.getsockname()[1]
+        vexo = self.client([(500, {"Retry-After": "0"}, None)], max_retries=1)
+        api_host, vexo.host = vexo.host, refused
+        vexo.capture("u", "refused")
+        vexo.flush()
+        self.assertEqual(len(self.errors), 1)
+        # The next batch gets a single attempt.
+        vexo.host = api_host
+        vexo.capture("u", "next")
+        vexo.flush()
+        self.assertEqual([r["body"]["batch"][0]["event"] for r in self.api.requests], ["next"])
+        self.assertEqual([getattr(e, "status", None) for e in self.errors[1:]], [500])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_registers_the_exit_send_once_however_often_the_process_forks(self):
+        self.client()
+        registered = len(multiprocessing.util._afterfork_registry)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            for _ in range(3):
+                pid = os.fork()
+                if pid == 0:
+                    os._exit(0)
+                os.waitpid(pid, 0)
+        self.assertEqual(len(multiprocessing.util._afterfork_registry), registered)
+
+    def test_an_exit_send_cut_off_at_its_deadline_leaves_the_circuit_closed(self):
+        # The API accepts the connection and never answers, so the request times out at the exit send's deadline.
+        silent = socket.socket()
+        self.addCleanup(silent.close)
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)
+        vexo = self.client([(500, {"Retry-After": "0"}, None)], shutdown_timeout=0.3)
+        api_host, vexo.host = vexo.host, "http://127.0.0.1:%d" % silent.getsockname()[1]
+        vexo.capture("u", "cut_off")
+        vexo._send_queue_by_deadline()
+        self.assertEqual(len(self.errors), 1)
+        # The next batch still gets its retries.
+        vexo.host = api_host
+        vexo.capture("u", "next")
+        vexo.flush()
+        self.assertEqual([r["body"]["batch"][0]["event"] for r in self.api.requests], ["next", "next"])
+        self.assertEqual(len(self.errors), 1)
 
     def test_flushes_when_the_queue_reaches_flush_at(self):
         vexo = self.client(flush_at=2)
@@ -477,6 +628,54 @@ class VexoTest(unittest.TestCase):
                 self.wait_for_requests(2, seconds=5)
                 events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
                 self.assertEqual(events, ["first", "second"])
+
+    @unittest.skipUnless(hasattr(os, "fork") and HAS_MULTIPROCESS, "needs fork and the multiprocess package")
+    @mock.patch.dict(os.environ, {"no_proxy": "*"})
+    def test_a_multiprocess_pool_worker_sends_its_queue_when_it_exits(self):
+        # multiprocess is a copy of multiprocessing that pickles with dill (pathos uses it).
+        import multiprocess
+        global _pool_client
+        for created in ("before the fork", "in the child"):
+            with self.subTest(client=created):
+                _pool_client = self.client(flush_interval=60)
+                options = {} if created == "before the fork" else {
+                    "initializer": _create_pool_client, "initargs": (self.api.host,)}
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    pool = multiprocess.get_context("fork").Pool(1, maxtasksperchild=1, **options)
+                    try:
+                        pool.map_async(_capture_in_pool, ["first", "second"]).get(timeout=10)
+                        pool.close()
+                        pool.join()
+                    finally:
+                        pool.terminate()
+                self.wait_for_requests(2, seconds=5)
+                events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
+                self.assertEqual(events, ["first", "second"])
+
+    @unittest.skipUnless(hasattr(os, "fork") and HAS_MULTIPROCESS, "needs fork and the multiprocess package")
+    def test_a_multiprocess_worker_sends_its_queue_when_multiprocess_is_imported_after_the_client(self):
+        self.client()
+        script = textwrap.dedent('''
+            import sys, warnings
+            from vexo import Vexo
+            vexo = Vexo("test-key", host=sys.argv[1], flush_interval=60)
+            import multiprocess
+
+            def task(event):
+                vexo.capture("pool", event)
+
+            if __name__ == "__main__":
+                warnings.simplefilter("ignore", DeprecationWarning)
+                pool = multiprocess.get_context("fork").Pool(1, maxtasksperchild=1)
+                pool.map(task, ["first", "second"])
+                pool.close()
+                pool.join()
+        ''')
+        env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*")
+        subprocess.run([sys.executable, "-c", script, self.api.host], env=env, check=True, timeout=60)
+        events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
+        self.assertEqual(events, ["first", "second"])
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     @mock.patch.dict(os.environ, {"no_proxy": "*"})

@@ -16,4 +16,6 @@ jobs:
     container: python:${{ matrix.python }}-slim
     steps:
       - uses: actions/checkout@v5
+      # Optional packages that some tests use: the SDK itself needs only the standard library.
+      - run: python -m pip install --quiet --root-user-action=ignore numpy pandas multiprocess
       - run: python -m unittest
