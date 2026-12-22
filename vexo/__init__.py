@@ -325,10 +325,15 @@ def _shutdown_at_exit(client):
     A multiprocessing finalizer runs when a multiprocessing child process, such as a Pool worker, ends normally, even
     one started with fork or forkserver, which ends with os._exit. A finalizer runs only in the process that
     registered it. A spawn child gets none: it ends with sys.exit, so atexit already shuts the client down, after the
-    child's threads finish, while before Python 3.13 a finalizer would run as soon as the child's target returns.
+    child's threads finish, while before Python 3.13 a finalizer would run as soon as the child's target returns. A child
+    that changes its own start method with set_start_method(force=True) before it creates a client is judged by the
+    new one.
+
+    Priority 100 runs it before multiprocessing's own finalizers, such as the ones that close a Queue (10) and
+    terminate a Pool (15), so on_error can still write to them.
     """
     if multiprocessing.get_start_method(allow_none=True) != "spawn":
-        multiprocessing.util.Finalize(None, client.shutdown, exitpriority=0)
+        multiprocessing.util.Finalize(None, client.shutdown, exitpriority=100)
 
 
 def _timestamp(timestamp):

@@ -1,6 +1,7 @@
 import json
 import multiprocessing
 import os
+import queue
 import socket
 import subprocess
 import sys
@@ -29,6 +30,15 @@ def _create_pool_client(host):
 
 
 def _capture_in_pool(event):
+    _pool_client.capture("pool", event)
+
+
+# The multiprocessing queue a Pool task writes to and _pool_client's on_error reports to, as a QueueHandler does.
+_pool_reports = None
+
+
+def _report_and_capture_in_pool(event):
+    _pool_reports.put("task ran")
     _pool_client.capture("pool", event)
 
 
@@ -402,6 +412,37 @@ class VexoTest(unittest.TestCase):
                 self.wait_for_requests(2, seconds=5)
                 events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
                 self.assertEqual(events, ["first", "second"])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_a_pool_worker_reports_to_a_multiprocessing_queue_as_it_exits(self):
+        # A worker's first put on a multiprocessing Queue registers a finalizer that closes the queue as the worker
+        # exits; a report put after it is lost.
+        global _pool_client, _pool_reports
+        context = multiprocessing.get_context("fork")
+        _pool_reports = context.Queue()
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        port = closed.getsockname()[1]
+        closed.close()
+        _pool_client = Vexo("test-key", host="http://127.0.0.1:%d" % port, max_retries=0, flush_interval=60,
+                            on_error=lambda error: _pool_reports.put("on_error"))
+        self.addCleanup(_pool_client.shutdown)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pool = context.Pool(1, maxtasksperchild=1)
+            try:
+                pool.map_async(_report_and_capture_in_pool, ["first"]).get(timeout=10)
+                pool.close()
+                pool.join()
+            finally:
+                pool.terminate()
+        reports = []
+        try:
+            while len(reports) < 2:
+                reports.append(_pool_reports.get(timeout=5))
+        except queue.Empty:
+            pass
+        self.assertEqual(reports, ["task ran", "on_error"])
 
     @unittest.skipUnless("forkserver" in multiprocessing.get_all_start_methods(), "needs forkserver")
     def test_a_forkserver_pool_worker_sends_its_queue_when_it_exits(self):
