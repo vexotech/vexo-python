@@ -69,8 +69,9 @@ class Vexo:
         atexit.register(self.shutdown)
         # A multiprocessing child process started with fork or forkserver doesn't run the atexit hooks it inherits,
         # and before Python 3.13 it runs none, so a finalizer covers it. register_after_fork adds one for a client that
-        # exists when multiprocessing starts the child: inherited through fork, or created while a forkserver child
-        # imports the main module. This call adds one for a client created after that, as in a Pool initializer.
+        # exists when multiprocessing starts the child: inherited through fork, or created while a forkserver or spawn
+        # child imports the main module. This call adds one for a client created after that, as in a Pool initializer.
+        # A spawn child ends with sys.exit, so its atexit hook still shuts the client down last.
         if multiprocessing.parent_process() is not None:
             _shutdown_at_exit(self)
         multiprocessing.util.register_after_fork(self, _shutdown_at_exit)
@@ -143,12 +144,20 @@ class Vexo:
         if not self._closed:
             self._worker.start()
 
-    def _reopen(self):
-        # A new queue and locks first, while _closed still turns messages away; then let them in and start sending.
-        self._reset_state()
-        self._deadline = None
-        self._closed = False
-        self._worker.start()
+    def _send_queue_by_deadline(self):
+        """Send what's queued, giving up after shutdown_timeout seconds as shutdown() does, but leave the client open.
+
+        When the worker is still sending at the deadline, its batch and the rest of the queue stay with it.
+        """
+        self._deadline = time.monotonic() + self.shutdown_timeout
+        try:
+            if self._send_lock.acquire(timeout=self._remaining()):
+                try:
+                    self._drain()
+                finally:
+                    self._send_lock.release()
+        finally:
+            self._deadline = None
 
     def _enqueue(self, build, message_id=None):
         """Queue the message that build() returns. Never raises: a message that is invalid, or that holds a value
@@ -359,11 +368,12 @@ def _shutdown_and_flush(client):
     # From Python 3.13, a fork or forkserver child flushes stdout and stderr before its exit finalizers run, then
     # calls os._exit, so flush what on_error printed.
     try:
-        client.shutdown()
         if threading.main_thread().is_alive():
             # Before Python 3.13, multiprocessing runs this as soon as the child's target returns, before the child's
-            # other threads finish, so reopen the client: what they capture is sent on the flush interval, as in 0.1.0.
-            client._reopen()
+            # other threads finish, so leave the client open: what they capture is sent as in 0.1.0.
+            client._send_queue_by_deadline()
+        else:
+            client.shutdown()
     finally:
         for stream in (sys.stdout, sys.stderr):
             try:

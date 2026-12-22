@@ -51,6 +51,21 @@ def _capture_from_a_thread_that_outlives_the_target():
     threading.Thread(target=capture_later).start()
 
 
+def _capture_and_let_the_worker_start(event):
+    _pool_client.capture("pool", event)
+    time.sleep(0.2)
+
+
+def _capture_while_the_exit_send_runs():
+    _pool_client.capture("target", "first")
+
+    def capture_during():
+        time.sleep(0.1)
+        _pool_client.capture("thread", "during")
+
+    threading.Thread(target=capture_during).start()
+
+
 def _capture_after_the_target_returns(host):
     vexo = Vexo("test-key", host=host, flush_interval=60)
 
@@ -468,6 +483,80 @@ class VexoTest(unittest.TestCase):
             child.join(10)
         self.wait_for_requests(2, seconds=5)
         self.assertEqual([m["event"] for r in self.api.requests for m in r["body"]["batch"]], ["late", "late"])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    @mock.patch.dict(os.environ, {"no_proxy": "*"})
+    def test_a_forked_child_queues_what_its_threads_capture_while_its_exit_send_runs(self):
+        # The API takes 0.5 s, so the thread captures while the exit send is in flight.
+        global _pool_client
+        _pool_client = self.client(delay=0.5)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            child = multiprocessing.get_context("fork").Process(target=_capture_while_the_exit_send_runs)
+            child.start()
+            child.join(10)
+        self.assertEqual(sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"]), ["during", "first"])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    @mock.patch.dict(os.environ, {"no_proxy": "*"})
+    def test_a_forked_child_gives_up_its_exit_send_at_shutdown_timeout(self):
+        # The API accepts the connection and never answers. With flush_at 1 the worker is already sending at exit.
+        for flush_at, sender in ((20, "the exit send"), (1, "the worker")):
+            with self.subTest(sender=sender):
+                self.assert_forked_child_gives_up_at_shutdown_timeout(flush_at)
+
+    def assert_forked_child_gives_up_at_shutdown_timeout(self, flush_at):
+        global _pool_client
+        silent = socket.socket()
+        self.addCleanup(silent.close)
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)
+        self.errors = []
+        _pool_client = Vexo("test-key", host="http://127.0.0.1:%d" % silent.getsockname()[1], max_retries=0,
+                            flush_at=flush_at, flush_interval=60, timeout=10, shutdown_timeout=0.5,
+                            on_error=self.errors.append)
+        self.addCleanup(_pool_client.shutdown)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            child = multiprocessing.get_context("fork").Process(target=_capture_and_let_the_worker_start,
+                                                                 args=("slow",))
+            started = time.monotonic()
+            child.start()
+            child.join(15)
+        self.assertLess(time.monotonic() - started, 3)
+        silent.settimeout(1)
+        try:
+            silent.accept()[0].close()
+        except socket.timeout:
+            self.fail("the child never sent its queue")
+
+    @unittest.skipUnless(hasattr(os, "fork") and sys.version_info >= (3, 13),
+                         "needs fork; before 3.13 the exit finalizer runs before the child's threads finish")
+    def test_a_forked_child_reports_what_it_captures_after_its_exit_shutdown(self):
+        # From 3.13 the exit finalizer runs after the child's threads finish, so it shuts the client down, and a
+        # capture from a later finalizer is reported instead of being left in a queue that nothing sends.
+        script = textwrap.dedent('''
+            import multiprocessing, multiprocessing.util, socket
+            from vexo import Vexo
+            closed = socket.socket()
+            closed.bind(("127.0.0.1", 0))
+            port = closed.getsockname()[1]
+            closed.close()
+            vexo = Vexo("test-key", host="http://127.0.0.1:%d" % port, max_retries=0, flush_interval=60,
+                        on_error=lambda error: print(error, flush=True))
+
+            def target():
+                multiprocessing.util.Finalize(None, vexo.capture, args=("u", "late"), exitpriority=50)
+
+            if __name__ == "__main__":
+                child = multiprocessing.get_context("fork").Process(target=target)
+                child.start()
+                child.join()
+        ''')
+        env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*")
+        result = subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=30, capture_output=True,
+                                text=True)
+        self.assertEqual(result.stdout.splitlines(), ["vexo: the client is shut down; message dropped"])
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     @mock.patch.dict(os.environ, {"no_proxy": "*"})
