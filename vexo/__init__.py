@@ -1,5 +1,6 @@
 """Send server-side events and identifies to Vexo. Standard library only."""
 
+import atexit
 import json
 import logging
 import multiprocessing.util
@@ -60,13 +61,17 @@ class Vexo:
         # Hands each connection to the client, so that shutdown() can abort the request in flight.
         self._opener = urllib.request.build_opener(_TrackedHTTPHandler(self._track), _TrackedHTTPSHandler(self._track))
         self._reset_state()
+        # atexit shuts the client down at exit in the usual order: before the exit hooks registered earlier, such as
+        # one that closes what on_error writes to. A forked child (gunicorn) that ends with sys.exit runs it too.
+        atexit.register(self.shutdown)
+        # A multiprocessing child process doesn't run the atexit hooks it inherits, and before Python 3.13 it runs
+        # none, so a finalizer covers it: this one for a client created in the child, and the one register_after_fork
+        # adds for a client inherited from the parent.
         _shutdown_at_exit(self)
-        if hasattr(os, "register_at_fork"):
-            # A forked child gets its own thread, locks, and exit finalizer; the parent keeps sending what it queued
-            # before the fork.
-            os.register_at_fork(after_in_child=self._after_fork)
-        # A multiprocessing child drops the finalizers it inherits after that hook runs, so it registers again here.
         multiprocessing.util.register_after_fork(self, _shutdown_at_exit)
+        if hasattr(os, "register_at_fork"):
+            # A forked child gets its own thread and locks; the parent keeps sending what it queued before the fork.
+            os.register_at_fork(after_in_child=self._reset_state)
 
     def capture(self, distinct_id, event, properties=None, timestamp=None, message_id=None):
         """Queue an event. `timestamp` (datetime, ISO 8601 string or epoch ms) defaults to now.
@@ -122,10 +127,6 @@ class Vexo:
             self._drain()
         finally:
             self._send_lock.release()
-
-    def _after_fork(self):
-        self._reset_state()
-        _shutdown_at_exit(self)
 
     def _reset_state(self):
         self._queue = []
@@ -320,9 +321,8 @@ def _shutdown_at_exit(client):
     """Run client.shutdown() when this process exits.
 
     A multiprocessing finalizer runs at interpreter exit (multiprocessing registers it with atexit) and also when a
-    multiprocessing child process, such as a Pool worker, ends normally. Such a child doesn't run the atexit handlers it
-    inherited: it ends with os._exit, and newer Pythons also clear them at the fork. A finalizer runs only in the
-    process that registered it, so each forked child registers its own.
+    multiprocessing child process, such as a Pool worker, ends normally, although that child ends with os._exit. A
+    finalizer runs only in the process that registered it.
     """
     multiprocessing.util.Finalize(None, client.shutdown, exitpriority=0)
 
