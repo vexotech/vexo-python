@@ -62,8 +62,8 @@ class Vexo:
         self._reset_state()
         _shutdown_at_exit(self)
         if hasattr(os, "register_at_fork"):
-            # A forked worker (gunicorn --preload, Celery prefork) gets its own thread, locks, and exit hook; the parent
-            # keeps sending what it queued before the fork.
+            # A forked child gets its own thread, locks, and exit finalizer; the parent keeps sending what it queued
+            # before the fork.
             os.register_at_fork(after_in_child=self._after_fork)
         # A multiprocessing child drops the finalizers it inherits after that hook runs, so it registers again here.
         multiprocessing.util.register_after_fork(self, _shutdown_at_exit)
