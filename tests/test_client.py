@@ -400,6 +400,7 @@ class VexoTest(unittest.TestCase):
         vexo.shutdown()
         release.set()
         thread.join(5)
+        vexo.flush()
         self.assertEqual(self.api.requests, [])
         self.assertEqual([str(error) for error in self.errors], ["vexo: the client is shut down; message dropped"])
 

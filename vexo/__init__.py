@@ -346,8 +346,8 @@ def _shutdown_at_exit(client):
     that changes its own start method with set_start_method(force=True) before it creates a client is judged by the
     new one.
 
-    Priority 100 runs it before multiprocessing's own finalizers, such as the ones that close a Queue (10) and
-    terminate a Pool (15), so on_error can still write to them.
+    Priority 100 is above every multiprocessing finalizer (the highest is 15), so it runs before the ones that close a
+    Queue or a Manager proxy (10), which on_error may write to.
     """
     if multiprocessing.get_start_method(allow_none=True) != "spawn":
         multiprocessing.util.Finalize(None, _shutdown_and_flush, args=(client,), exitpriority=100)
