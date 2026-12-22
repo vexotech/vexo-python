@@ -146,14 +146,18 @@ class Vexo:
         try:
             message = build()
             message["messageId"] = str(message_id or uuid.uuid4())
-            # allow_nan=False: the API rejects NaN and Infinity, so such a message is dropped here instead of failing
-            # its whole batch with a 400.
-            body = json.dumps(message, default=_json_value, separators=(",", ":"), allow_nan=False)
         except VexoError as error:
             self.on_error(error)
             return
         except Exception as error:  # noqa: BLE001 -- the caller's values can raise anything; capture() never raises
-            self.on_error(VexoError("vexo: message dropped, it can't be converted to JSON: %s" % error))
+            self.on_error(VexoError("vexo: message dropped, it can't be read or converted: %s" % error))
+            return
+        try:
+            # allow_nan=False: the API rejects NaN and Infinity, so such a message is dropped here instead of failing
+            # its whole batch with a 400.
+            body = json.dumps(message, default=_json_value, separators=(",", ":"), allow_nan=False)
+        except Exception as error:  # noqa: BLE001 -- str() of a value, or a value nested too deeply, can raise anything
+            self.on_error(VexoError("vexo: message dropped, it can't be sent as JSON: %s" % error))
             return
         size = len(body.encode("utf-8"))
         if size + BATCH_ENVELOPE_BYTES > MAX_BODY_BYTES:
