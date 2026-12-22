@@ -350,6 +350,11 @@ class VexoTest(unittest.TestCase):
             def __str__(self):
                 raise RuntimeError("no str()")
 
+        class Raising:
+            # str() raises an exception that holds this object, so str() of that exception raises too.
+            def __str__(self):
+                raise TypeError(self)
+
         class Ambiguous:
             # Like a pandas Series or a NumPy array: no single truth value.
             def __bool__(self):
@@ -364,16 +369,20 @@ class VexoTest(unittest.TestCase):
         vexo.capture("u", "ambiguous_properties", Ambiguous())
         vexo.identify(Ambiguous())
         vexo.capture("u", "unprintable_property", {"x": Unprintable()})
+        vexo.capture(Raising(), "raising_id")
+        vexo.capture("u", "raising_property", {"x": Raising()})
         vexo.capture("u", "ok")
         vexo.flush()
 
         self.assertEqual([m["event"] for m in self.api.requests[0]["body"]["batch"]], ["ok"])
-        self.assertEqual([type(error) for error in self.errors], [VexoError] * 8)
+        self.assertEqual([type(error) for error in self.errors], [VexoError] * 10)
         self.assertEqual([str(error).split(": ")[1] for error in self.errors],
                          ["message dropped, it can't be read or converted"] * 7
-                         + ["message dropped, it can't be sent as JSON"])
+                         + ["message dropped, it can't be sent as JSON"]
+                         + ["message dropped, it can't be read or converted", "message dropped, it can't be sent as JSON"])
         self.assertEqual(str(self.errors[0]), "vexo: message dropped, it can't be read or converted: "
                                               "cannot convert float NaN to integer")
+        self.assertEqual(str(self.errors[8]), "vexo: message dropped, it can't be read or converted: TypeError")
 
     @mock.patch.dict(os.environ, {"no_proxy": "*"})
     def test_a_spawned_child_sends_what_its_threads_capture_after_its_target_returns(self):

@@ -156,14 +156,14 @@ class Vexo:
             self.on_error(error)
             return
         except Exception as error:  # noqa: BLE001 -- the caller's values can raise anything; capture() never raises
-            self.on_error(VexoError("vexo: message dropped, it can't be read or converted: %s" % error))
+            self.on_error(VexoError("vexo: message dropped, it can't be read or converted: %s" % _reason(error)))
             return
         try:
             # allow_nan=False: the API rejects NaN and Infinity, so such a message is dropped here instead of failing
             # its whole batch with a 400.
             body = json.dumps(message, default=_json_value, separators=(",", ":"), allow_nan=False)
         except Exception as error:  # noqa: BLE001 -- str() of a value, or a value nested too deeply, can raise anything
-            self.on_error(VexoError("vexo: message dropped, it can't be sent as JSON: %s" % error))
+            self.on_error(VexoError("vexo: message dropped, it can't be sent as JSON: %s" % _reason(error)))
             return
         size = len(body.encode("utf-8"))
         if size + BATCH_ENVELOPE_BYTES > MAX_BODY_BYTES:
@@ -320,6 +320,14 @@ class _TrackedHTTPHandler(_TrackConnections, urllib.request.HTTPHandler):
 
 class _TrackedHTTPSHandler(_TrackConnections, urllib.request.HTTPSHandler):
     pass
+
+
+def _reason(error):
+    """str(error), or its type's name when str() raises, as it can for an exception that holds the caller's value."""
+    try:
+        return str(error)
+    except Exception:  # noqa: BLE001 -- a value's str() can raise anything
+        return type(error).__name__
 
 
 def _shutdown_at_exit(client):
