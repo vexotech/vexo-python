@@ -415,8 +415,9 @@ class VexoTest(unittest.TestCase):
 
     @mock.patch.dict(os.environ, {"no_proxy": "*"})
     def test_a_spawned_child_sends_what_its_threads_capture_after_its_target_returns(self):
-        # A spawned child ends with sys.exit, so the client's atexit hook runs after the child's threads finish. An
-        # exit finalizer would shut the client down earlier, when the target returns, on Python 3.12 and before.
+        # A spawned child ends with sys.exit, so the client's atexit hook runs after the child's threads finish. On
+        # Python 3.12 and before, the exit finalizer runs earlier, when the target returns, and must leave the client
+        # open for them.
         self.client()
         child = multiprocessing.get_context("spawn").Process(target=_capture_after_the_target_returns,
                                                              args=(self.api.host,))
