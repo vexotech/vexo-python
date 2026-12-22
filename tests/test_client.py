@@ -540,7 +540,7 @@ class VexoTest(unittest.TestCase):
         vexo = self.client(delay=0.6, max_retries=0, shutdown_timeout=0.3)
         for event in "abcd":
             vexo.capture("u", event)
-        vexo.flush_at = 2  # Batches of 2 from here, lowered after queueing so the worker isn't woken.
+        vexo.flush_at = 2  # Batches of 2 from here. The worker that "late" wakes waits for the exit send to finish.
         late = threading.Timer(0.1, vexo.capture, args=("u", "late"))
         late.start()
         vexo._send_queue_by_deadline()
@@ -549,11 +549,28 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(str(self.errors[1]), "vexo: shutdown deadline reached; 2 message(s) dropped")
 
     def test_the_exit_send_ends_its_retry_wait_at_its_deadline(self):
-        vexo = self.client(responses=[(503, {"Retry-After": "5"}, None)], shutdown_timeout=0.3)
+        # Each cause is retried after a wait of at least 0.5 s; the exit send has 0.1 s.
+        failed = {"success": True, "code": 200, "data": {"accepted": 0, "dropped": [],
+                                                         "failed": [{"index": 0, "reason": "retry"}]}}
+        causes = (("HTTP 503", [(503, {"Retry-After": "5"}, None)]), ("failed message", [(200, {}, failed)]))
+        for cause, responses in causes:
+            with self.subTest(cause=cause):
+                self.assert_exit_send_ends_its_retry_wait(self.client(responses=responses, shutdown_timeout=0.1))
+        with self.subTest(cause="refused connection"):
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            self.errors = []
+            vexo = Vexo("test-key", host="http://127.0.0.1:%d" % port, flush_interval=60, shutdown_timeout=0.1,
+                        on_error=self.errors.append)
+            self.addCleanup(vexo.shutdown)
+            self.assert_exit_send_ends_its_retry_wait(vexo)
+
+    def assert_exit_send_ends_its_retry_wait(self, vexo):
         vexo.capture("u", "e")
         started = time.monotonic()
         vexo._send_queue_by_deadline()
-        self.assertLess(time.monotonic() - started, 2)
+        self.assertLess(time.monotonic() - started, 0.4)
         self.assertEqual([str(e) for e in self.errors], ["vexo: shutdown deadline reached before the batch was sent"])
 
     def test_the_exit_send_reports_the_timeout_it_gives_up_on_at_its_deadline(self):
