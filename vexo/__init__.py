@@ -69,9 +69,9 @@ class Vexo:
         atexit.register(self.shutdown)
         # A multiprocessing child process started with fork or forkserver doesn't run the atexit hooks it inherits,
         # and before Python 3.13 it runs none, so a finalizer covers it. register_after_fork adds one for a client that
-        # exists when multiprocessing starts the child: inherited through fork, or created while a forkserver or spawn
-        # child imports the main module. This call adds one for a client created after that, as in a Pool initializer.
-        # A spawn child ends with sys.exit, so its atexit hook still shuts the client down last.
+        # exists when multiprocessing starts the child: inherited through fork, or created while a forkserver child
+        # imports the main module. This call adds one for a client created after that, as in a Pool initializer. A
+        # spawn child ends with sys.exit, so its atexit hook shuts the client down in any case.
         if multiprocessing.parent_process() is not None:
             _shutdown_at_exit(self)
         multiprocessing.util.register_after_fork(self, _shutdown_at_exit)
@@ -114,7 +114,8 @@ class Vexo:
 
         What is still queued at the deadline is dropped and reported to on_error. Runs when the process exits
         normally too, including a multiprocessing child process such as a Pool worker that ends without being
-        terminated.
+        terminated. Before Python 3.13, a child started with fork or forkserver runs its exit send while its other
+        threads may still capture, so it sends only what's queued then and doesn't close the client.
         """
         if self._deadline is None:
             self._deadline = time.monotonic() + self.shutdown_timeout
@@ -145,19 +146,19 @@ class Vexo:
             self._worker.start()
 
     def _send_queue_by_deadline(self):
-        """Send what's queued, giving up after shutdown_timeout seconds as shutdown() does, but leave the client open.
+        """Send what's queued now, giving up after shutdown_timeout seconds like shutdown(), but keep the client open.
 
-        When the worker is still sending at the deadline, its batch and the rest of the queue stay with it.
+        What other threads queue meanwhile is left for the worker. So are the worker's batch and the queue when the
+        worker is still sending at the deadline: nothing is aborted or reported then.
         """
-        self._deadline = time.monotonic() + self.shutdown_timeout
-        try:
-            if self._send_lock.acquire(timeout=self._remaining()):
-                try:
-                    self._drain()
-                finally:
-                    self._send_lock.release()
-        finally:
-            self._deadline = None
+        deadline = time.monotonic() + self.shutdown_timeout
+        if self._send_lock.acquire(timeout=self._remaining(deadline)):
+            try:
+                with self._lock:
+                    queued = len(self._queue)
+                self._drain(deadline, queued)
+            finally:
+                self._send_lock.release()
 
     def _enqueue(self, build, message_id=None):
         """Queue the message that build() returns. Never raises: a message that is invalid, or that holds a value
@@ -358,7 +359,7 @@ def _reason(error):
 
 
 def _shutdown_at_exit(client):
-    """Run client.shutdown() when this process exits.
+    """Send the client's queue when this process exits.
 
     A multiprocessing finalizer runs when a multiprocessing child process, such as a Pool worker, ends normally, even
     one started with fork or forkserver, which ends with os._exit. A finalizer runs only in the process that
@@ -376,7 +377,8 @@ def _shutdown_and_flush(client):
     try:
         if threading.main_thread().is_alive():
             # Before Python 3.13, multiprocessing runs this as soon as the child's target returns, before the child's
-            # other threads finish, so leave the client open: what they capture is sent as in 0.1.0.
+            # other threads finish, so send only what's queued now and leave the client open: what they capture is
+            # sent on the flush interval, as in 0.1.0.
             client._send_queue_by_deadline()
         else:
             client.shutdown()

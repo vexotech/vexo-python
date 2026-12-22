@@ -56,12 +56,23 @@ def _capture_and_let_the_worker_start(event):
     time.sleep(0.2)
 
 
+def _capture_from_a_busy_thread():
+    def capture_often():
+        for i in range(100):
+            _pool_client.capture("thread", "busy%d" % i)
+            time.sleep(0.005)
+        _pool_client.flush()
+
+    threading.Thread(target=capture_often).start()
+
+
 def _capture_while_the_exit_send_runs():
     _pool_client.capture("target", "first")
 
     def capture_during():
         time.sleep(0.1)
         _pool_client.capture("thread", "during")
+        _pool_client.flush()
 
     threading.Thread(target=capture_during).start()
 
@@ -496,6 +507,95 @@ class VexoTest(unittest.TestCase):
             child.start()
             child.join(10)
         self.assertEqual(sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"]), ["during", "first"])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    @mock.patch.dict(os.environ, {"no_proxy": "*"})
+    def test_a_forked_child_sends_everything_a_thread_captures_for_longer_than_shutdown_timeout(self):
+        # The thread captures for over 0.5 s after the target returns, then flushes; the exit send has 0.3 s.
+        global _pool_client
+        _pool_client = self.client(delay=0.03, flush_interval=0.05, shutdown_timeout=0.3)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            child = multiprocessing.get_context("fork").Process(target=_capture_from_a_busy_thread)
+            child.start()
+            child.join(10)
+        events = [m["event"] for r in self.api.requests for m in r["body"]["batch"]]
+        self.assertEqual(sorted(events), sorted("busy%d" % i for i in range(100)))
+
+    def test_the_exit_send_sends_only_what_was_queued_when_it_started(self):
+        vexo = self.client(delay=0.2)
+        for event in "abcd":
+            vexo.capture("u", event)
+        # Batches of 3 from here, lowered after queueing so the worker isn't woken; "late" never fills one.
+        vexo.flush_at = 3
+        late = threading.Timer(0.1, vexo.capture, args=("u", "late"))
+        late.start()
+        vexo._send_queue_by_deadline()
+        late.join()
+        self.assertEqual(self.batches(), [["a", "b", "c"], ["d"]])
+        vexo.flush()
+        self.assertEqual(self.batches(), [["a", "b", "c"], ["d"], ["late"]])
+
+    def test_the_exit_send_drops_only_what_was_queued_when_it_started(self):
+        vexo = self.client(delay=0.6, max_retries=0, shutdown_timeout=0.3)
+        for event in "abcd":
+            vexo.capture("u", event)
+        vexo.flush_at = 2  # Batches of 2 from here, lowered after queueing so the worker isn't woken.
+        late = threading.Timer(0.1, vexo.capture, args=("u", "late"))
+        late.start()
+        vexo._send_queue_by_deadline()
+        late.join()
+        self.assertEqual([[m["event"] for m in e.batch] for e in self.errors], [["a", "b"], ["c", "d"]])
+        self.assertEqual(str(self.errors[1]), "vexo: shutdown deadline reached; 2 message(s) dropped")
+
+    def test_the_exit_send_ends_its_retry_wait_at_its_deadline(self):
+        vexo = self.client(responses=[(503, {"Retry-After": "5"}, None)], shutdown_timeout=0.3)
+        vexo.capture("u", "e")
+        started = time.monotonic()
+        vexo._send_queue_by_deadline()
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual([str(e) for e in self.errors], ["vexo: shutdown deadline reached before the batch was sent"])
+
+    def test_the_exit_send_reports_the_timeout_it_gives_up_on_at_its_deadline(self):
+        # The API accepts the connection and never answers, so the request times out at the deadline.
+        silent = socket.socket()
+        self.addCleanup(silent.close)
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)
+        self.errors = []
+        vexo = Vexo("test-key", host="http://127.0.0.1:%d" % silent.getsockname()[1], flush_interval=60,
+                    shutdown_timeout=0.3, on_error=self.errors.append)
+        self.addCleanup(vexo.shutdown)
+        vexo.capture("u", "e")
+        vexo._send_queue_by_deadline()
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("timed out", str(self.errors[0]))
+
+    def batches(self):
+        return [[m["event"] for m in r["body"]["batch"]] for r in self.api.requests]
+
+    def test_shutdown_from_another_thread_while_the_exit_send_runs_keeps_its_deadline(self):
+        # The worker is sending when the exit send starts, and shutdown() starts while the exit send waits for it.
+        for i in range(5):
+            with self.subTest(run=i):
+                vexo = self.client(delay=0.3, flush_at=1)
+                vexo.capture("u", "e%d" % i)
+                time.sleep(0.05)
+                raised = []
+
+                def stop():
+                    time.sleep(0.05)
+                    try:
+                        vexo.shutdown()
+                    except Exception as error:  # noqa: BLE001
+                        raised.append(error)
+
+                stopper = threading.Thread(target=stop)
+                stopper.start()
+                vexo._send_queue_by_deadline()
+                stopper.join(5)
+                self.assertEqual(raised, [])
+                self.assertEqual(self.errors, [])
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     @mock.patch.dict(os.environ, {"no_proxy": "*"})
