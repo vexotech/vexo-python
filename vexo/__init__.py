@@ -3,6 +3,7 @@
 import atexit
 import json
 import logging
+import multiprocessing
 import multiprocessing.util
 import os
 import random
@@ -64,10 +65,11 @@ class Vexo:
         # atexit shuts the client down at exit in the usual order: before the exit hooks registered earlier, such as
         # one that closes what on_error writes to. A forked child (gunicorn) that ends with sys.exit runs it too.
         atexit.register(self.shutdown)
-        # A multiprocessing child process doesn't run the atexit hooks it inherits, and before Python 3.13 it runs
-        # none, so a finalizer covers it: this one for a client created in the child, and the one register_after_fork
-        # adds for a client inherited from the parent.
-        _shutdown_at_exit(self)
+        # A multiprocessing child process started with fork or forkserver doesn't run the atexit hooks it inherits,
+        # and before Python 3.13 it runs none, so a finalizer covers it: this one for a client created in the child,
+        # and the one register_after_fork adds for a client inherited from the parent.
+        if multiprocessing.parent_process() is not None:
+            _shutdown_at_exit(self)
         multiprocessing.util.register_after_fork(self, _shutdown_at_exit)
         if hasattr(os, "register_at_fork"):
             # A forked child gets its own thread and locks; the parent keeps sending what it queued before the fork.
@@ -320,9 +322,9 @@ class _TrackedHTTPSHandler(_TrackConnections, urllib.request.HTTPSHandler):
 def _shutdown_at_exit(client):
     """Run client.shutdown() when this process exits.
 
-    A multiprocessing finalizer runs at interpreter exit (multiprocessing registers it with atexit) and also when a
-    multiprocessing child process, such as a Pool worker, ends normally, although that child ends with os._exit. A
-    finalizer runs only in the process that registered it.
+    A multiprocessing finalizer runs when a multiprocessing child process, such as a Pool worker, ends normally, even
+    one started with fork or forkserver, which ends with os._exit. A finalizer runs only in the process that
+    registered it.
     """
     multiprocessing.util.Finalize(None, client.shutdown, exitpriority=0)
 

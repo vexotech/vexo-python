@@ -400,9 +400,10 @@ class VexoTest(unittest.TestCase):
         events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
         self.assertEqual(events, ["from_child", "from_parent"])
 
-    def test_shuts_down_before_the_exit_hooks_registered_before_the_client(self):
+    def test_shuts_down_once_before_the_exit_hooks_registered_before_the_client(self):
         # An exit hook registered before the client, such as one that closes the reporter on_error writes to, runs
-        # after the client's shutdown, so it still sees what shutdown reports.
+        # after the client's shutdown, so it still sees what shutdown reports. Only a multiprocessing child needs the
+        # exit finalizer too; in other processes a second shutdown could wait out the abort grace again.
         script = textwrap.dedent('''
             import atexit, socket, sys
             from vexo import Vexo
@@ -411,14 +412,18 @@ class VexoTest(unittest.TestCase):
             closed.bind(("127.0.0.1", 0))
             port = closed.getsockname()[1]
             closed.close()
-            vexo = Vexo("test-key", host="http://127.0.0.1:%d" % port, max_retries=0, flush_interval=60,
-                        on_error=lambda error: print("on_error"))
+            class Counting(Vexo):
+                def shutdown(self):
+                    print("shutdown")
+                    super().shutdown()
+            vexo = Counting("test-key", host="http://127.0.0.1:%d" % port, max_retries=0, flush_interval=60,
+                            on_error=lambda error: print("on_error"))
             vexo.capture("u", "event")
         ''')
         env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*")
         result = subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=30, capture_output=True,
                                 text=True)
-        self.assertEqual(result.stdout.splitlines(), ["on_error", "hook closed"])
+        self.assertEqual(result.stdout.splitlines(), ["shutdown", "on_error", "hook closed"])
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     def test_a_forked_child_sends_from_its_own_thread(self):
