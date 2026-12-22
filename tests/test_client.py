@@ -365,15 +365,16 @@ class VexoTest(unittest.TestCase):
                 _pool_client = self.client(flush_interval=60)
                 options = {} if created == "before the fork" else {
                     "initializer": _create_pool_client, "initargs": (self.api.host,)}
+                # The pool forks again from its handler thread to replace a worker, so ignore the warning throughout.
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", DeprecationWarning)
                     pool = multiprocessing.get_context("fork").Pool(1, maxtasksperchild=1, **options)
-                try:
-                    pool.map_async(_capture_in_pool, ["first", "second"]).get(timeout=10)
-                    pool.close()
-                    pool.join()
-                finally:
-                    pool.terminate()
+                    try:
+                        pool.map_async(_capture_in_pool, ["first", "second"]).get(timeout=10)
+                        pool.close()
+                        pool.join()
+                    finally:
+                        pool.terminate()
                 self.wait_for_requests(2, seconds=5)
                 events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
                 self.assertEqual(events, ["first", "second"])
