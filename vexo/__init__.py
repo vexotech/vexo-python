@@ -160,7 +160,7 @@ class Vexo:
     def _reset_state(self):
         self._queue = []
         self._lock = threading.Lock()
-        # Reentrant, because on_error runs while a batch is sent and may call flush() or shutdown().
+        # Reentrant, because on_error runs while a batch is sent and may call flush().
         self._send_lock = threading.RLock()
         self._wake = threading.Event()
         self._interrupt = threading.Event()
