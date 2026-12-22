@@ -446,8 +446,9 @@ class VexoTest(unittest.TestCase):
 
     @unittest.skipUnless("forkserver" in multiprocessing.get_all_start_methods(), "needs forkserver")
     def test_a_forkserver_pool_worker_sends_its_queue_when_it_exits(self):
-        # forkserver, the Linux default from Python 3.14, imports the main module once in its server process, so each
-        # worker inherits the client that the module creates.
+        # forkserver, the Linux default from Python 3.14, imports the main module before each worker runs its target
+        # (once in the server from 3.14, in each worker before that), so the client the module creates already exists
+        # when multiprocessing runs its after-fork hooks.
         self.client()
         script = textwrap.dedent('''
             import multiprocessing, os

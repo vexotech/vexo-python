@@ -66,8 +66,9 @@ class Vexo:
         # one that closes what on_error writes to. A forked child (gunicorn) that ends with sys.exit runs it too.
         atexit.register(self.shutdown)
         # A multiprocessing child process started with fork or forkserver doesn't run the atexit hooks it inherits,
-        # and before Python 3.13 it runs none, so a finalizer covers it: this one for a client created in the child,
-        # and the one register_after_fork adds for a client inherited from the parent.
+        # and before Python 3.13 it runs none, so a finalizer covers it. register_after_fork adds one for a client that
+        # exists when multiprocessing starts the child: inherited through fork, or created while a spawn or forkserver
+        # child imports the main module. This call adds one for a client created after that, as in a Pool initializer.
         if multiprocessing.parent_process() is not None:
             _shutdown_at_exit(self)
         multiprocessing.util.register_after_fork(self, _shutdown_at_exit)
