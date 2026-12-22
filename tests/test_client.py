@@ -4,6 +4,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
 import threading
 import time
@@ -364,7 +365,6 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(str(self.errors[0]), "vexo: message dropped, it can't be read or converted: "
                                               "cannot convert float NaN to integer")
 
-    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     @mock.patch.dict(os.environ, {"no_proxy": "*"})
     def test_a_spawned_child_sends_what_its_threads_capture_after_its_target_returns(self):
         # A spawned child ends with sys.exit, so the client's atexit hook runs after the child's threads finish. An
@@ -378,6 +378,7 @@ class VexoTest(unittest.TestCase):
         events = [m["event"] for r in self.api.requests for m in r["body"]["batch"]]
         self.assertEqual(events, ["after_the_target"])
 
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     @mock.patch.dict(os.environ, {"no_proxy": "*"})
     def test_a_pool_worker_sends_its_queue_when_it_exits(self):
         # A multiprocessing child doesn't run the atexit handlers it inherited. maxtasksperchild=1 ends each child
@@ -401,6 +402,35 @@ class VexoTest(unittest.TestCase):
                 self.wait_for_requests(2, seconds=5)
                 events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
                 self.assertEqual(events, ["first", "second"])
+
+    @unittest.skipUnless("forkserver" in multiprocessing.get_all_start_methods(), "needs forkserver")
+    def test_a_forkserver_pool_worker_sends_its_queue_when_it_exits(self):
+        # forkserver, the Linux default from Python 3.14, imports the main module once in its server process, so each
+        # worker inherits the client that the module creates.
+        self.client()
+        script = textwrap.dedent('''
+            import multiprocessing, os
+            from vexo import Vexo
+            vexo = Vexo("test-key", host=os.environ["VEXO_TEST_HOST"], flush_interval=60)
+
+            def capture(event):
+                vexo.capture("pool", event)
+
+            if __name__ == "__main__":
+                pool = multiprocessing.get_context("forkserver").Pool(1, maxtasksperchild=1)
+                pool.map(capture, ["first", "second"])
+                pool.close()
+                pool.join()
+        ''')
+        env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*", VEXO_TEST_HOST=self.api.host)
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "forkserver_pool.py")
+            with open(path, "w") as file:
+                file.write(script)
+            subprocess.run([sys.executable, path], env=env, check=True, timeout=60)
+        self.wait_for_requests(2, seconds=5)
+        events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
+        self.assertEqual(events, ["first", "second"])
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     def test_sends_the_queue_when_a_script_or_its_forked_child_exits_normally(self):
