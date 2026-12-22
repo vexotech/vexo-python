@@ -28,6 +28,7 @@ BATCH_ENVELOPE_BYTES = len('{"batch":[]}')
 MAX_BACKOFF_SECONDS = 30.0
 # After aborting the worker's request at the shutdown deadline, how long shutdown() waits for it to report the batch.
 ABORT_GRACE_SECONDS = 0.5
+SHUT_DOWN = "vexo: the client is shut down; message dropped"
 
 log = logging.getLogger("vexo")
 
@@ -147,7 +148,7 @@ class Vexo:
         """Queue the message that build() returns. Never raises: a message that is invalid, or that holds a value
         that can't be converted, is dropped and reported to on_error."""
         if self._closed:
-            self.on_error(VexoError("vexo: the client is shut down; message dropped"))
+            self.on_error(VexoError(SHUT_DOWN))
             return
         try:
             message = build()
@@ -170,11 +171,16 @@ class Vexo:
             self.on_error(VexoError("vexo: message dropped, it is larger than 5 MB"))
             return
         with self._lock:
+            # shutdown() sets _closed before it sends the queue, which it takes under this lock, so a message that
+            # shutdown() overtook while this one was being built is reported here, not left in a queue nothing sends.
+            closed = self._closed
             full = len(self._queue) >= self.max_queue_size
-            if not full:
+            if not closed and not full:
                 self._queue.append((message, body, size))
             ready = len(self._queue) >= self.flush_at
-        if full:
+        if closed:
+            self.on_error(VexoError(SHUT_DOWN))
+        elif full:
             self.on_error(VexoError("vexo: the queue is full; message dropped"))
         elif ready:
             self._wake.set()
@@ -350,12 +356,14 @@ def _shutdown_at_exit(client):
 def _shutdown_and_flush(client):
     # From Python 3.13, a fork or forkserver child flushes stdout and stderr before its exit finalizers run, then
     # calls os._exit, so flush what on_error printed.
-    client.shutdown()
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.flush()
-        except Exception:
-            pass
+    try:
+        client.shutdown()
+    finally:
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.flush()
+            except Exception:
+                pass
 
 
 def _timestamp(timestamp):

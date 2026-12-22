@@ -384,6 +384,25 @@ class VexoTest(unittest.TestCase):
                                               "cannot convert float NaN to integer")
         self.assertEqual(str(self.errors[8]), "vexo: message dropped, it can't be read or converted: TypeError")
 
+    def test_reports_a_message_that_shutdown_overtakes_while_it_is_being_queued(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class Slow:
+            def __str__(self):
+                entered.set()
+                release.wait(5)
+                return "slow"
+
+        vexo = self.client()
+        thread = threading.Thread(target=vexo.capture, args=("u", "late", {"x": Slow()}))
+        thread.start()
+        self.assertTrue(entered.wait(5))
+        vexo.shutdown()
+        release.set()
+        thread.join(5)
+        self.assertEqual(self.api.requests, [])
+        self.assertEqual([str(error) for error in self.errors], ["vexo: the client is shut down; message dropped"])
+
     @mock.patch.dict(os.environ, {"no_proxy": "*"})
     def test_a_spawned_child_sends_what_its_threads_capture_after_its_target_returns(self):
         # A spawned child ends with sys.exit, so the client's atexit hook runs after the child's threads finish. An
@@ -457,15 +476,26 @@ class VexoTest(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     def test_what_on_error_prints_as_a_forked_child_exits_reaches_stdout(self):
         # From Python 3.13, a fork child flushes stdout before it runs its exit finalizers, then calls os._exit.
+        for then in ("returns", "raises"):
+            with self.subTest(on_error=then):
+                self.assert_forked_child_prints_on_error(then)
+
+    def assert_forked_child_prints_on_error(self, then):
         script = textwrap.dedent('''
-            import multiprocessing, socket
+            import multiprocessing, socket, sys
             from vexo import Vexo
             closed = socket.socket()
             closed.bind(("127.0.0.1", 0))
             port = closed.getsockname()[1]
             closed.close()
+
+            def on_error(error):
+                print("on_error")
+                if sys.argv[1] == "raises":
+                    raise RuntimeError("on_error failed")
+
             vexo = Vexo("test-key", host="http://127.0.0.1:%d" % port, max_retries=0, flush_interval=60,
-                        on_error=lambda error: print("on_error"))
+                        on_error=on_error)
 
             def capture():
                 vexo.capture("u", "event")
@@ -476,8 +506,8 @@ class VexoTest(unittest.TestCase):
                 child.join()
         ''')
         env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*")
-        result = subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=30, capture_output=True,
-                                text=True)
+        result = subprocess.run([sys.executable, "-c", script, then], env=env, check=True, timeout=30,
+                                capture_output=True, text=True)
         self.assertEqual(result.stdout.splitlines(), ["on_error"])
 
     @unittest.skipUnless("forkserver" in multiprocessing.get_all_start_methods(), "needs forkserver")
