@@ -1,6 +1,10 @@
 import json
+import multiprocessing
 import os
 import socket
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 import unittest
@@ -11,6 +15,19 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from vexo import Vexo, VexoError
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The client a Pool task uses: inherited through fork, or created in the child by _create_pool_client.
+_pool_client = None
+
+
+def _create_pool_client(host):
+    global _pool_client
+    _pool_client = Vexo("test-key", host=host, flush_interval=60)
+
+
+def _capture_in_pool(event):
+    _pool_client.capture("pool", event)
 
 
 class FakeApi:
@@ -332,6 +349,48 @@ class VexoTest(unittest.TestCase):
         for error in self.errors:
             self.assertIsInstance(error, VexoError)
             self.assertIn("message dropped", str(error))
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_a_pool_worker_sends_its_queue_when_it_exits(self):
+        # A multiprocessing child ends with os._exit, which skips atexit. maxtasksperchild=1 ends each child after
+        # one task, as a recycled worker does; flush_interval 60 leaves the event queued until then.
+        os.environ.setdefault("no_proxy", "*")
+        global _pool_client
+        for created in ("before the fork", "in the child"):
+            with self.subTest(client=created):
+                _pool_client = self.client()
+                options = {} if created == "before the fork" else {
+                    "initializer": _create_pool_client, "initargs": (self.api.host,)}
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    pool = multiprocessing.get_context("fork").Pool(1, maxtasksperchild=1, **options)
+                pool.map(_capture_in_pool, ["first", "second"])
+                pool.close()
+                pool.join()
+                self.wait_for_requests(2, seconds=5)
+                events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
+                self.assertEqual(events, ["first", "second"])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_sends_the_queue_when_a_script_or_its_forked_child_exits_normally(self):
+        # gunicorn's workers are forked children that end with sys.exit, so they exit like a script does.
+        self.client()
+        script = textwrap.dedent('''
+            import os, sys, warnings
+            from vexo import Vexo
+            vexo = Vexo("test-key", host=sys.argv[1], flush_interval=60)
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+            if pid == 0:
+                vexo.capture("child", "from_child")
+                sys.exit(0)
+            os.waitpid(pid, 0)
+            vexo.capture("parent", "from_parent")
+        ''')
+        env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*")
+        subprocess.run([sys.executable, "-c", script, self.api.host], env=env, check=True, timeout=30)
+        events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
+        self.assertEqual(events, ["from_child", "from_parent"])
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     def test_a_forked_child_sends_from_its_own_thread(self):

@@ -1,8 +1,8 @@
 """Send server-side events and identifies to Vexo. Standard library only."""
 
-import atexit
 import json
 import logging
+import multiprocessing.util
 import os
 import random
 import socket
@@ -60,11 +60,13 @@ class Vexo:
         # Hands each connection to the client, so that shutdown() can abort the request in flight.
         self._opener = urllib.request.build_opener(_TrackedHTTPHandler(self._track), _TrackedHTTPSHandler(self._track))
         self._reset_state()
-        atexit.register(self.shutdown)
+        _shutdown_at_exit(self)
         if hasattr(os, "register_at_fork"):
-            # A forked worker (gunicorn --preload, Celery prefork) gets its own thread and locks; the parent keeps
-            # sending what it queued before the fork.
-            os.register_at_fork(after_in_child=self._reset_state)
+            # A forked worker (gunicorn --preload, Celery prefork) gets its own thread, locks, and exit hook; the parent
+            # keeps sending what it queued before the fork.
+            os.register_at_fork(after_in_child=self._after_fork)
+        # A multiprocessing child drops the finalizers it inherits after that hook runs, so it registers again here.
+        multiprocessing.util.register_after_fork(self, _shutdown_at_exit)
 
     def capture(self, distinct_id, event, properties=None, timestamp=None, message_id=None):
         """Queue an event. `timestamp` (datetime, ISO 8601 string or epoch ms) defaults to now.
@@ -99,7 +101,8 @@ class Vexo:
     def shutdown(self):
         """Stop the background thread and send everything queued, giving up after shutdown_timeout seconds.
 
-        What is still queued at the deadline is dropped and reported to on_error. Runs at interpreter exit too.
+        What is still queued at the deadline is dropped and reported to on_error. Runs when the process exits too,
+        including a multiprocessing child process such as a Pool worker.
         """
         if self._deadline is None:
             self._deadline = time.monotonic() + self.shutdown_timeout
@@ -118,6 +121,10 @@ class Vexo:
             self._drain()
         finally:
             self._send_lock.release()
+
+    def _after_fork(self):
+        self._reset_state()
+        _shutdown_at_exit(self)
 
     def _reset_state(self):
         self._queue = []
@@ -302,6 +309,16 @@ class _TrackedHTTPHandler(_TrackConnections, urllib.request.HTTPHandler):
 
 class _TrackedHTTPSHandler(_TrackConnections, urllib.request.HTTPSHandler):
     pass
+
+
+def _shutdown_at_exit(client):
+    """Run client.shutdown() when this process exits.
+
+    A multiprocessing finalizer runs at interpreter exit (multiprocessing registers it with atexit) and also when a
+    multiprocessing child process, such as a Pool worker, ends with os._exit, which skips atexit. It runs only in the
+    process that registered it, so each forked child registers its own.
+    """
+    multiprocessing.util.Finalize(None, client.shutdown, exitpriority=0)
 
 
 def _timestamp(timestamp):
