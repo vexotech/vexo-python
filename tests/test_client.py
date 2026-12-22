@@ -31,6 +31,16 @@ def _capture_in_pool(event):
     _pool_client.capture("pool", event)
 
 
+def _capture_after_the_target_returns(host):
+    vexo = Vexo("test-key", host=host, flush_interval=60)
+
+    def capture_later():
+        time.sleep(0.2)
+        vexo.capture("thread", "after_the_target")
+
+    threading.Thread(target=capture_later).start()
+
+
 class FakeApi:
     """A local API that records each batch request and answers with the next scripted response."""
 
@@ -355,6 +365,19 @@ class VexoTest(unittest.TestCase):
                                               "cannot convert float NaN to integer")
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    @mock.patch.dict(os.environ, {"no_proxy": "*"})
+    def test_a_spawned_child_sends_what_its_threads_capture_after_its_target_returns(self):
+        # A spawned child ends with sys.exit, so the client's atexit hook runs after the child's threads finish. An
+        # exit finalizer would shut the client down earlier, when the target returns, on Python 3.12 and before.
+        self.client()
+        child = multiprocessing.get_context("spawn").Process(target=_capture_after_the_target_returns,
+                                                             args=(self.api.host,))
+        child.start()
+        child.join(timeout=30)
+        self.wait_for_requests(1, seconds=5)
+        events = [m["event"] for r in self.api.requests for m in r["body"]["batch"]]
+        self.assertEqual(events, ["after_the_target"])
+
     @mock.patch.dict(os.environ, {"no_proxy": "*"})
     def test_a_pool_worker_sends_its_queue_when_it_exits(self):
         # A multiprocessing child doesn't run the atexit handlers it inherited. maxtasksperchild=1 ends each child
