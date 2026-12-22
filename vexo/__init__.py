@@ -15,7 +15,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 
 __all__ = ["Vexo", "VexoError"]
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 DEFAULT_HOST = "https://api.vexo.co"
 # The server rejects a batch of more than 500 messages or a body over 5 MB.
