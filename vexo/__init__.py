@@ -70,8 +70,7 @@ class Vexo:
         # A multiprocessing child process started with fork or forkserver doesn't run the atexit hooks it inherits,
         # and before Python 3.13 it runs none, so a finalizer covers it. register_after_fork adds one for a client that
         # exists when multiprocessing starts the child: inherited through fork, or created while a forkserver child
-        # imports the main module. This call adds one for a client created after that, as in a Pool initializer. A spawn
-        # child gets none; see _shutdown_at_exit.
+        # imports the main module. This call adds one for a client created after that, as in a Pool initializer.
         if multiprocessing.parent_process() is not None:
             _shutdown_at_exit(self)
         multiprocessing.util.register_after_fork(self, _shutdown_at_exit)
@@ -143,6 +142,13 @@ class Vexo:
         self._worker = threading.Thread(target=self._run, name="vexo-flush", daemon=True)
         if not self._closed:
             self._worker.start()
+
+    def _reopen(self):
+        # A new queue and locks first, while _closed still turns messages away; then let them in and start sending.
+        self._reset_state()
+        self._deadline = None
+        self._closed = False
+        self._worker.start()
 
     def _enqueue(self, build, message_id=None):
         """Queue the message that build() returns. Never raises: a message that is invalid, or that holds a value
@@ -341,16 +347,12 @@ def _shutdown_at_exit(client):
 
     A multiprocessing finalizer runs when a multiprocessing child process, such as a Pool worker, ends normally, even
     one started with fork or forkserver, which ends with os._exit. A finalizer runs only in the process that
-    registered it. A spawn child gets none: it ends with sys.exit, so atexit already shuts the client down, after the
-    child's threads finish, while before Python 3.13 a finalizer would run as soon as the child's target returns. A child
-    that changes its own start method with set_start_method(force=True) before it creates a client is judged by the
-    new one.
+    registered it.
 
     Priority 100 is above every multiprocessing finalizer (the highest is 15), so it runs before the ones that close a
     Queue or a Manager proxy (10), which on_error may write to.
     """
-    if multiprocessing.get_start_method(allow_none=True) != "spawn":
-        multiprocessing.util.Finalize(None, _shutdown_and_flush, args=(client,), exitpriority=100)
+    multiprocessing.util.Finalize(None, _shutdown_and_flush, args=(client,), exitpriority=100)
 
 
 def _shutdown_and_flush(client):
@@ -358,6 +360,10 @@ def _shutdown_and_flush(client):
     # calls os._exit, so flush what on_error printed.
     try:
         client.shutdown()
+        if threading.main_thread().is_alive():
+            # Before Python 3.13, multiprocessing runs this as soon as the child's target returns, before the child's
+            # other threads finish, so reopen the client: what they capture is sent on the flush interval, as in 0.1.0.
+            client._reopen()
     finally:
         for stream in (sys.stdout, sys.stderr):
             try:

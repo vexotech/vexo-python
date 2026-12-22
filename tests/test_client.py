@@ -42,6 +42,15 @@ def _report_and_capture_in_pool(event):
     _pool_client.capture("pool", event)
 
 
+def _capture_from_a_thread_that_outlives_the_target():
+    def capture_later():
+        time.sleep(0.2)
+        _pool_client.capture("thread", "late")
+        time.sleep(1)
+
+    threading.Thread(target=capture_later).start()
+
+
 def _capture_after_the_target_returns(host):
     vexo = Vexo("test-key", host=host, flush_interval=60)
 
@@ -441,6 +450,23 @@ class VexoTest(unittest.TestCase):
                 self.wait_for_requests(2, seconds=5)
                 events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
                 self.assertEqual(events, ["first", "second"])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    @mock.patch.dict(os.environ, {"no_proxy": "*"})
+    def test_a_forked_child_keeps_sending_what_its_threads_capture_after_its_target_returns(self):
+        # Before Python 3.13, multiprocessing runs the exit finalizer as soon as the target returns, while the child's
+        # other threads may still capture; what they capture is still sent on the flush interval, and retried, as in
+        # 0.1.0.
+        global _pool_client
+        _pool_client = self.client(responses=[(500, {"Retry-After": "0"}, None)], flush_interval=0.1,
+                                   shutdown_timeout=0.1)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            child = multiprocessing.get_context("fork").Process(target=_capture_from_a_thread_that_outlives_the_target)
+            child.start()
+            child.join(10)
+        self.wait_for_requests(2, seconds=5)
+        self.assertEqual([m["event"] for r in self.api.requests for m in r["body"]["batch"]], ["late", "late"])
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
     @mock.patch.dict(os.environ, {"no_proxy": "*"})
