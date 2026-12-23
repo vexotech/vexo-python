@@ -65,7 +65,7 @@ class Vexo:
         if not api_key:
             raise ValueError("vexo: an API key is required")
         self.api_key = api_key
-        self.host = host.rstrip("/")
+        self.host = host.strip().rstrip("/")  # whitespace, as a .env file can leave, would land in the path
         self.flush_at = max(1, min(flush_at, MAX_BATCH_SIZE))
         self.flush_interval = flush_interval
         self.max_retries = max_retries
@@ -320,7 +320,8 @@ class Vexo:
     def _send(self, batch, deadline=None):
         # urllib would hand the batch to its ftp or file handler, or fail it as if the network were down (SPEC W3).
         if not _is_http_url(self.host):
-            raise VexoError("vexo: batch not sent: host must be an http or https URL; check the host setting")
+            raise VexoError("vexo: batch not sent: host must be an http or https URL without a user name or password; "
+                            "check the host setting")
         max_retries = 0 if self._circuit_open else self.max_retries
         attempt = 0
         # What the last attempt failed with, if it failed as a whole: reported when the deadline ends the wait (C17).
@@ -383,6 +384,8 @@ class Vexo:
             "User-Agent": "vexo-python/" + __version__,
         })
         timeout = max(0.001, min(self.timeout, self._remaining(deadline)))
+        # This request has no socket until it connects: an abort mark left on an earlier one doesn't name it.
+        self._track(None)
         with self._opener.open(request, timeout=timeout) as response:
             try:
                 body = response.read()
@@ -607,7 +610,7 @@ def _json_value(value):
         return float(str(value)) if kind == "f" else value.item()
     numpy_ms = _numpy_epoch_ms(value)
     if numpy_ms is not None:
-        if value.dtype.name.endswith(("[D]", "[W]", "[M]", "[Y]")):
+        if value.dtype.name.rstrip("]")[-1] in "DWMY":  # datetime64[D], [2D], [W], [6M], [Y]: the unit's letter
             return str(value.astype("datetime64[D]"))
         return _iso(EPOCH + timedelta(milliseconds=numpy_ms))
     if isinstance(value, Decimal):

@@ -252,6 +252,18 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(len(self.api.requests), 1)
         self.assertEqual(self.errors, [])
 
+    def test_strips_whitespace_around_the_host(self):
+        # As a .env file can leave it. The space after the slash would otherwise land in the path.
+        api = FakeApi()
+        self.addCleanup(api.close)
+        self.errors = []
+        vexo = Vexo("test-key", host=" %s/ \n" % api.host, flush_interval=60, on_error=self.errors.append)
+        self.addCleanup(vexo.shutdown)
+        vexo.capture("u", "e")
+        vexo.flush()
+        self.assertEqual([r["path"] for r in api.requests], ["/v1/batch"])
+        self.assertEqual(self.errors, [])
+
     def test_strips_whitespace_around_the_api_key(self):
         api = FakeApi()
         self.addCleanup(api.close)
@@ -295,7 +307,7 @@ class VexoTest(unittest.TestCase):
         vexo = self.client()
         vexo.capture("u", "datetime64", {"at": np.datetime64("2026-11-07T12:00:00.123456"), "day": np.datetime64("2026-11-07"),
                                          "week": np.datetime64("2026-11-07", "W"), "month": np.datetime64("2026-11"),
-                                         "year": np.datetime64("2026")},
+                                         "year": np.datetime64("2026"), "two_days": np.datetime64("2026-11-07", "2D")},
                      timestamp=np.datetime64("2026-11-07T12:00:00.123"))
         vexo.capture("u", "int64", timestamp=np.int64(1794052800123))
         vexo.capture("u", "decimal", timestamp=Decimal("1794052800123"))
@@ -305,7 +317,7 @@ class VexoTest(unittest.TestCase):
         batch = self.api.requests[0]["body"]["batch"]
         self.assertEqual([m["timestamp"] for m in batch], [1794052800123] * 3 + ["1794052800123 milliseconds"])
         self.assertEqual(batch[0]["properties"], {"at": "2026-11-07T12:00:00.123Z", "day": "2026-11-07", "week": "2026-11-05",
-                                                  "month": "2026-11-01", "year": "2026-01-01"})
+                                                  "month": "2026-11-01", "year": "2026-01-01", "two_days": "2026-11-07"})
         self.assertEqual(self.errors, [])
 
     @unittest.skipUnless(HAS_NUMPY, "needs numpy")
@@ -754,7 +766,7 @@ class VexoTest(unittest.TestCase):
         # Each byte arrives within `timeout`, which bounds only each read, so only the deadline ends the send.
         for name in ("shutdown", "exit send"):
             with self.subTest(name):
-                vexo = self.client([(200, {}, DRIP)], timeout=2, shutdown_timeout=1)
+                vexo = self.client([(200, {}, DRIP)], timeout=2, shutdown_timeout=1, max_retries=1)
                 vexo.capture("u", "a")
 
                 started = time.monotonic()
@@ -765,11 +777,22 @@ class VexoTest(unittest.TestCase):
                 self.assertTrue(str(self.errors[0]).startswith(
                     "vexo: batch sent, but its HTTP 200 response couldn't be read: "), self.errors[0])
                 if name == "exit send":
-                    # The exit send leaves the client open, and the abort doesn't touch its later requests.
+                    # The exit send leaves the client open, and the abort doesn't touch its later requests: one that
+                    # fails before it has a socket is a network error, retried until it opens the circuit.
+                    with socket.socket() as probe:
+                        probe.bind(("127.0.0.1", 0))
+                        refused = "http://127.0.0.1:%d" % probe.getsockname()[1]
+                    api_host, vexo.host = vexo.host, refused
+                    vexo.capture("u", "refused")
+                    vexo.flush()
+                    self.assertEqual(len(self.errors), 2)
+                    self.assertIn("Connection refused", str(self.errors[1]))
+                    self.assertTrue(vexo._circuit_open)
+                    vexo.host = api_host
                     vexo.capture("u", "b")
                     vexo.flush()
                     self.assertEqual(self.batches()[-1], ["b"])
-                    self.assertEqual(len(self.errors), 1)
+                    self.assertEqual(len(self.errors), 2)
 
     def test_shutdown_aborts_the_workers_body_read_over_tls_at_the_deadline(self):
         # The API is HTTPS: the TLS socket, which wraps the connection's socket and detaches it, is what an abort
@@ -805,6 +828,28 @@ class VexoTest(unittest.TestCase):
         vexo.capture("u", "a")
         vexo.shutdown()
         self.assertEqual(len(self.api.requests), 1)
+        self.assertEqual(self.errors, [])
+
+    def test_an_abort_that_fires_as_its_send_ends_does_not_reach_the_next_request(self):
+        # The body ends at 1.2 s, just after the abort fires at the 1 s deadline (no grace), and before the abort
+        # reaches the socket: here, not until the next request arrives. The exit send waits for that abort to end, so
+        # the next request can't be the one it shuts down.
+        vexo = self.client([(200, {}, LATE), (200, {}, LATE)], delay=0.6, timeout=5, shutdown_timeout=1)
+        abort_request = vexo._abort_request
+
+        def abort_late():
+            until = time.monotonic() + 1
+            while len(self.api.requests) < 2 and time.monotonic() < until:
+                time.sleep(0.01)
+            abort_request()
+
+        vexo._abort_request = abort_late
+        vexo.capture("u", "a")
+        with mock.patch("vexo.ABORT_GRACE_SECONDS", 0):
+            vexo._send_queue_by_deadline()
+        vexo.capture("u", "b")
+        vexo.flush()
+        self.assertEqual(self.batches(), [["a"], ["b"]])
         self.assertEqual(self.errors, [])
 
     def test_the_exit_send_still_sends_when_no_thread_can_start(self):
@@ -855,7 +900,8 @@ class VexoTest(unittest.TestCase):
 
                 # No request, no retry and no circuit: each batch is reported once, pointing at the host setting.
                 self.assertEqual(post.call_count, 0)
-                message = "vexo: batch not sent: host must be an http or https URL; check the host setting"
+                message = ("vexo: batch not sent: host must be an http or https URL without a user name or password; "
+                           "check the host setting")
                 self.assertEqual([(str(e), getattr(e, "status", None), [m["event"] for m in e.batch])
                                   for e in self.errors], [(message, None, ["a"]), (message, None, ["b"])])
                 self.assertFalse(vexo._circuit_open)
