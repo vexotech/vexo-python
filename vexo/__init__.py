@@ -207,27 +207,27 @@ class Vexo:
         """Queue the message that build() returns. Never raises: a message that is invalid, or that holds a value
         that can't be converted, is dropped and reported to on_error."""
         if self._closed:
-            self.on_error(VexoError(SHUT_DOWN))
+            self._notify(VexoError(SHUT_DOWN))
             return
         try:
             message = build()
             message["messageId"] = str(message_id or uuid.uuid4())
         except VexoError as error:
-            self.on_error(error)
+            self._notify(error)
             return
         except Exception as error:  # noqa: BLE001 -- the caller's values can raise anything; capture() never raises
-            self.on_error(VexoError("vexo: message dropped, it can't be read or converted: %s" % _reason(error)))
+            self._notify(VexoError("vexo: message dropped, it can't be read or converted: %s" % _reason(error)))
             return
         try:
             # allow_nan=False: the API rejects NaN and Infinity, so such a message is dropped here instead of failing
             # its whole batch with a 400.
             body = json.dumps(message, default=_json_value, separators=(",", ":"), allow_nan=False)
         except Exception as error:  # noqa: BLE001 -- str() of a value, or a value nested too deeply, can raise anything
-            self.on_error(VexoError("vexo: message dropped, it can't be sent as JSON: %s" % _reason(error)))
+            self._notify(VexoError("vexo: message dropped, it can't be sent as JSON: %s" % _reason(error)))
             return
         size = len(body.encode("utf-8"))
         if size + BATCH_ENVELOPE_BYTES > MAX_BODY_BYTES:
-            self.on_error(VexoError("vexo: message dropped, it is larger than 5 MB"))
+            self._notify(VexoError("vexo: message dropped, it is larger than 5 MB"))
             return
         with self._lock:
             # shutdown() sets _closed before it sends the queue, which it takes under this lock, so a message that
@@ -238,9 +238,9 @@ class Vexo:
                 self._queue.append((message, body, size))
             ready = len(self._queue) >= self.flush_at
         if closed:
-            self.on_error(VexoError(SHUT_DOWN))
+            self._notify(VexoError(SHUT_DOWN))
         elif full:
-            self.on_error(VexoError("vexo: the queue is full; message dropped"))
+            self._notify(VexoError("vexo: the queue is full; message dropped"))
         elif ready:
             self._wake.set()
 
@@ -270,7 +270,7 @@ class Vexo:
                     self._send(batch, deadline)
                 except Exception as error:  # noqa: BLE001 -- every send failure is reported, never raised
                     error.batch = [message for message, _, _ in batch]
-                    self.on_error(error)
+                    self._notify(error)
         finally:
             self._draining_thread = None
 
@@ -311,7 +311,7 @@ class Vexo:
         if dropped:
             error = VexoError("vexo: shutdown deadline reached; %d message(s) dropped" % len(dropped))
             error.batch = [message for message, _, _ in dropped]
-            self.on_error(error)
+            self._notify(error)
 
     # POST /v1/batch. Network errors, 429 and 5xx are retried with exponential backoff (or the server's Retry-After);
     # messages the server reports as failed are sent again the same way. Dropped messages are reported, not retried.
@@ -404,7 +404,7 @@ class Vexo:
             error = VexoError("vexo: %s %d message(s): %s" % (what, len(results), results[0]["reason"]))
             error.dropped = [{"message": batch[r["index"]][0] if r["index"] < len(batch) else None, "reason": r["reason"]}
                              for r in results]
-            self.on_error(error)
+            self._notify(error)
 
     # Seconds left until `deadline`, by default shutdown()'s.
     def _remaining(self, deadline=None):
@@ -413,6 +413,10 @@ class Vexo:
 
     def _sleep(self, seconds, deadline=None):
         self._interrupt.wait(min(seconds, self._remaining(deadline)))
+
+    def _notify(self, error):
+        """Report `error` to on_error. Every report goes through here (SPEC C21)."""
+        self.on_error(error)
 
     def _track(self, sock):
         self._socket = sock
