@@ -596,11 +596,15 @@ def _json_value(value):
     """The JSON form of a value json.dumps can't encode, the same in every Vexo SDK (SPEC.md M11).
 
     A datetime or a NumPy datetime64 becomes "2026-11-07T12:00:00.000Z" (a datetime64 in days, weeks, months or years
-    "2026-11-07", like a date), a Decimal plain decimal notation with all its digits, and anything else (a date, a UUID)
-    str(value). NaT raises ValueError.
+    "2026-11-07", like a date), a NumPy bool or number the Python bool or number it holds (a float32 with its own
+    shortest digits, 0.1 rather than 0.10000000149011612), a Decimal plain decimal notation with all its digits, and
+    anything else (a date, a UUID) str(value). NaT raises ValueError.
     """
     if isinstance(value, datetime):
         return _iso(value)
+    kind = getattr(getattr(value, "dtype", None), "kind", None)
+    if kind in ("b", "i", "u", "f") and getattr(value, "shape", None) == ():
+        return float(str(value)) if kind == "f" else value.item()
     numpy_ms = _numpy_epoch_ms(value)
     if numpy_ms is not None:
         if value.dtype.name.endswith(("[D]", "[W]", "[M]", "[Y]")):

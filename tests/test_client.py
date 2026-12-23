@@ -308,6 +308,23 @@ class VexoTest(unittest.TestCase):
                                                   "month": "2026-11-01", "year": "2026-01-01"})
         self.assertEqual(self.errors, [])
 
+    @unittest.skipUnless(HAS_NUMPY, "needs numpy")
+    def test_sends_numpy_bools_and_numbers_as_json_bools_and_numbers(self):
+        # As pandas hands them out, from a row or a column's sum (SPEC M11).
+        import numpy as np
+        vexo = self.client()
+        vexo.capture("u", "scalars", {"count": np.int64(5), "size": np.uint8(255), "ratio": np.float32(0.1),
+                                      "big": np.float64(1e300), "flag": np.bool_(True), "array": np.array([1, 2])})
+        vexo.capture("u", "nan", {"ratio": np.float32("nan")})
+        vexo.flush()
+        batch = self.api.requests[0]["body"]["batch"]
+        # A float32 keeps its own shortest digits, 0.1, not those of the nearest double, 0.10000000149011612.
+        self.assertEqual([m["properties"] for m in batch],
+                         [{"count": 5, "size": 255, "ratio": 0.1, "big": 1e300, "flag": True, "array": "[1 2]"}])
+        # NaN is dropped and reported, as a float's is.
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn("can't be sent as JSON", str(self.errors[0]))
+
     @unittest.skipUnless(HAS_NUMPY and HAS_PANDAS, "needs numpy and pandas")
     def test_drops_a_message_with_a_not_a_time_value(self):
         import numpy as np
