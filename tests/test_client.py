@@ -26,10 +26,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 HAS_PANDAS = importlib.util.find_spec("pandas") is not None
 HAS_MULTIPROCESS = importlib.util.find_spec("multiprocess") is not None
-# FakeApi payloads: send the headers and part of the body, then close the connection, or stall for 2 seconds; or
-# answer with a line that isn't HTTP.
+# FakeApi payloads: send the headers and part of the body, then close the connection, or stall for 2 seconds (with no
+# Content-Length: the body ends when the connection closes), or send one more byte every 0.2 seconds, never finishing;
+# or answer with a line that isn't HTTP.
 BREAK_OFF = object()
 STALL = object()
+STALL_UNFRAMED = object()
+DRIP = object()
 NOT_HTTP = object()
 # The client a Pool task uses: inherited through fork, or created in the child by _create_pool_client.
 _pool_client = None
@@ -118,16 +121,24 @@ class FakeApi:
                     self.wfile.write(b"garbage\r\n\r\n")
                     self.close_connection = True
                     return
-                if payload is BREAK_OFF or payload is STALL:
+                if payload in (BREAK_OFF, STALL, STALL_UNFRAMED, DRIP):
                     self.send_response(status)
-                    self.send_header("Content-Length", "100")
+                    if payload is not STALL_UNFRAMED:
+                        self.send_header("Content-Length", "100")
                     for name, value in headers.items():
                         self.send_header(name, value)
                     self.end_headers()
                     self.wfile.write(b'{"success":')
                     self.wfile.flush()
-                    if payload is STALL:
+                    if payload in (STALL, STALL_UNFRAMED):
                         time.sleep(2)
+                    for _ in range(80 if payload is DRIP else 0):
+                        time.sleep(0.2)
+                        try:
+                            self.wfile.write(b" ")
+                            self.wfile.flush()
+                        except OSError:  # the client gave up
+                            break
                     self.close_connection = True
                     return
                 if payload is None:
@@ -398,6 +409,17 @@ class VexoTest(unittest.TestCase):
         self.assertEqual([r["body"]["batch"][0]["event"] for r in self.api.requests], ["cut_off", "next", "next"])
         self.assertEqual(len(self.errors), 1)
 
+    def test_a_4xx_on_the_last_retry_leaves_the_circuit_closed(self):
+        vexo = self.client([(503, {"Retry-After": "0"}, None), (400, {}, None), (500, {"Retry-After": "0"}, None)],
+                           max_retries=1)
+        vexo.capture("u", "rejected")
+        vexo.flush()
+        vexo.capture("u", "next")
+        vexo.flush()
+        # "next" still gets its retry after the 500.
+        self.assertEqual(self.batches(), [["rejected"], ["rejected"], ["next"], ["next"]])
+        self.assertEqual([getattr(e, "status", None) for e in self.errors], [400])
+
     def test_a_batch_that_uses_up_its_retries_on_network_errors_opens_the_circuit(self):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
@@ -655,11 +677,14 @@ class VexoTest(unittest.TestCase):
         self.assertEqual([m["event"] for e in self.errors for m in getattr(e, "batch", [])], ["a"])
 
     def test_shutdown_aborts_the_workers_body_read_in_flight_at_the_deadline(self):
-        cases = (("200", 200, "vexo: batch sent, but its HTTP 200 response couldn't be read: "),
-                 ("503", 503, "vexo: batch rejected with HTTP 503: (body cut off: "))
-        for name, status, message in cases:
+        cases = (("200", 200, STALL, "vexo: batch sent, but its HTTP 200 response couldn't be read: "),
+                 # Cut off, a body that ends when the connection closes looks complete: it isn't (SPEC C25).
+                 ("200, framed by close", 200, STALL_UNFRAMED,
+                  "vexo: batch sent, but its HTTP 200 response couldn't be read: "),
+                 ("503", 503, STALL, "vexo: batch rejected with HTTP 503: (body cut off: "))
+        for name, status, payload, message in cases:
             with self.subTest(status=name):
-                vexo = self.client([(status, {}, STALL)], flush_at=1, timeout=30, shutdown_timeout=0.5)
+                vexo = self.client([(status, {}, payload)], flush_at=1, timeout=30, shutdown_timeout=0.5)
                 vexo.capture("u", "a")
                 self.wait_for_requests(1)
                 time.sleep(0.1)  # the worker has the headers and waits for the rest of the body (STALL: 2 s)
@@ -671,6 +696,55 @@ class VexoTest(unittest.TestCase):
                 self.assertEqual(len(self.errors), 1)
                 self.assertTrue(str(self.errors[0]).startswith(message), self.errors[0])
                 self.assertEqual([m["event"] for m in self.errors[0].batch], ["a"])
+
+    def test_aborts_its_own_send_at_the_deadline_while_a_body_keeps_arriving(self):
+        # Each byte arrives within `timeout`, which bounds only each read, so only the deadline ends the send.
+        for name in ("shutdown", "exit send"):
+            with self.subTest(name):
+                vexo = self.client([(200, {}, DRIP)], timeout=2, shutdown_timeout=1)
+                vexo.capture("u", "a")
+
+                started = time.monotonic()
+                vexo.shutdown() if name == "shutdown" else vexo._send_queue_by_deadline()
+
+                self.assertLess(time.monotonic() - started, 2)
+                self.assertEqual(len(self.errors), 1)
+                self.assertTrue(str(self.errors[0]).startswith(
+                    "vexo: batch sent, but its HTTP 200 response couldn't be read: "), self.errors[0])
+
+    def test_shutdown_aborts_the_workers_request_stuck_in_an_https_proxys_connect(self):
+        silent = socket.socket()  # a proxy that accepts the connection and never answers CONNECT
+        self.addCleanup(silent.close)
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)
+        self.errors = []
+        with mock.patch.dict(os.environ, {"https_proxy": "http://127.0.0.1:%d" % silent.getsockname()[1]}):
+            os.environ.pop("no_proxy", None)
+            os.environ.pop("NO_PROXY", None)
+            vexo = Vexo("test-key", host="https://api.example.test", flush_at=1, timeout=30, shutdown_timeout=0.5,
+                        on_error=self.errors.append)
+        self.addCleanup(vexo.shutdown)
+        vexo.capture("u", "a")
+        time.sleep(0.3)  # the worker waits for the proxy's answer
+
+        started = time.monotonic()
+        vexo.shutdown()
+
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual([m["event"] for e in self.errors for m in getattr(e, "batch", [])], ["a"])
+
+    def test_a_send_by_its_deadline_returns_as_soon_as_it_has_sent(self):
+        for name in ("shutdown", "exit send"):
+            with self.subTest(name):
+                vexo = self.client(shutdown_timeout=2)
+                vexo.capture("u", "a")
+
+                started = time.monotonic()
+                vexo.shutdown() if name == "shutdown" else vexo._send_queue_by_deadline()
+
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertEqual(self.batches(), [["a"]])
+                self.assertEqual(self.errors, [])
 
     def test_shutdown_ends_the_workers_backoff_wait_at_the_deadline(self):
         vexo = self.client([(503, {"Retry-After": "30"}, {"success": False})], flush_at=1, shutdown_timeout=0.5)

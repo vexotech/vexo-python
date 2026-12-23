@@ -168,7 +168,7 @@ class Vexo:
             self._drop_queue()
             return
         try:
-            self._drain()
+            self._drain_by_deadline()
         finally:
             self._send_lock.release()
 
@@ -196,7 +196,7 @@ class Vexo:
             try:
                 with self._lock:
                     queued = len(self._queue)
-                self._drain(deadline, queued)
+                self._drain_by_deadline(deadline, queued)
             finally:
                 self._send_lock.release()
 
@@ -270,6 +270,18 @@ class Vexo:
                     self.on_error(error)
         finally:
             self._draining_thread = None
+
+    def _drain_by_deadline(self, deadline=None, limit=None):
+        """_drain() on this thread, and abort its request in flight at the deadline: `timeout` bounds each network
+        operation, so a response that keeps arriving would outlast it."""
+        abort = threading.Timer(self._remaining(deadline), self._abort_request)
+        abort.daemon = True
+        abort.start()
+        try:
+            self._drain(deadline, limit)
+        finally:
+            abort.cancel()
+            abort.join()  # an abort already under way ends before the worker can start a request
 
     # Up to flush_at messages, and up to `limit`, that fit in one request body.
     def _next_batch(self, limit=None):
@@ -363,6 +375,11 @@ class Vexo:
             except (OSError, http.client.HTTPException) as error:
                 raise _UnreadResponse("vexo: batch sent, but its HTTP %d response couldn't be read: %s"
                                       % (response.status, _reason(error))) from error
+            # The deadline aborts a read that would outlast it, and a body that ends when the connection closes then
+            # looks complete (SPEC C25).
+            if self._remaining(deadline) <= 0:
+                raise _UnreadResponse("vexo: batch sent, but its HTTP %d response couldn't be read: the shutdown "
+                                      "deadline cut it off" % response.status)
         return _response_data(body)
 
     def _report(self, batch, results, what):
@@ -414,6 +431,16 @@ class _TrackConnections:
 
         class Tracked(http_class):
             def connect(self):
+                # The raw socket as soon as it exists (an HTTPS proxy's CONNECT runs inside connect()), then the
+                # socket TLS wraps it in.
+                create = self._create_connection
+
+                def create_and_track(*args, **kwargs):
+                    sock = create(*args, **kwargs)
+                    track(sock)
+                    return sock
+
+                self._create_connection = create_and_track
                 super().connect()
                 track(self.sock)
 
