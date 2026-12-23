@@ -333,8 +333,7 @@ class Vexo:
     def _send(self, batch, deadline=None):
         # urllib would hand the batch to its ftp or file handler, or fail it as if the network were down (SPEC W3).
         if not _is_http_url(self.host):
-            raise VexoError("vexo: batch not sent: host must be an http or https URL without a user name or password; "
-                            "check the host setting")
+            raise VexoError(_BAD_HOST)
         max_retries = 0 if self._circuit_open else self.max_retries
         attempt = 0
         # What the last attempt failed with, if it failed as a whole: reported when the deadline ends the wait (C17).
@@ -515,6 +514,10 @@ class _TrackedHTTPHandler(_TrackConnections, urllib.request.HTTPHandler):
 
 class _TrackedHTTPSHandler(_TrackConnections, urllib.request.HTTPSHandler):
     pass
+
+
+_BAD_HOST = ("vexo: batch not sent: host must be an http or https URL without a user name or password; "
+             "check the host setting")
 
 
 def _is_http_url(url):
