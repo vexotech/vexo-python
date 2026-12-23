@@ -76,8 +76,7 @@ class Vexo:
         # Set by a batch that used up its retries: later batches get one attempt until a request succeeds.
         self._circuit_open = False
         self._deadline = None
-        self._connection = None
-        # Hands each connection to the client, so that shutdown() can abort the request in flight.
+        # Hands each connection's socket to the client, so that shutdown() can abort the request in flight.
         self._opener = urllib.request.build_opener(_TrackedHTTPHandler(self._track), _TrackedHTTPSHandler(self._track))
         self._reset_state()
         # atexit shuts the client down at exit in the usual order: before the exit hooks registered earlier, such as
@@ -177,6 +176,8 @@ class Vexo:
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._draining_thread = None
+        # The socket of the last request, which a forked child must not abort: the parent may still be using it.
+        self._socket = None
         self._wake = threading.Event()
         self._interrupt = threading.Event()
         self._worker = threading.Thread(target=self._run, name="vexo-flush", daemon=True)
@@ -298,9 +299,11 @@ class Vexo:
     def _send(self, batch, deadline=None):
         max_retries = 0 if self._circuit_open else self.max_retries
         attempt = 0
+        # What the last attempt failed with, if it failed as a whole: reported when the deadline ends the wait (C17).
+        last_error = None
         while True:
             if attempt and self._remaining(deadline) <= 0:
-                raise VexoError("vexo: shutdown deadline reached before the batch was sent")
+                raise last_error or VexoError("vexo: shutdown deadline reached before the batch was sent")
             try:
                 result = self._post(batch, deadline)
             except urllib.error.HTTPError as error:
@@ -311,15 +314,20 @@ class Vexo:
                     if retryable and attempt >= max_retries:
                         self._circuit_open = True
                     raise rejected from None
+                last_error = rejected
                 wait = _retry_after(error)
                 self._sleep(_backoff(attempt) if wait is None else wait, deadline)
-            except (urllib.error.URLError, OSError, _UnreadResponse):
-                # _UnreadResponse: its lists of dropped and failed messages are lost. The API stores a resent capture
-                # once (SPEC A18); a resent identify merges the same traits again.
+            except http.client.InvalidURL:
+                raise
+            except (urllib.error.URLError, OSError, http.client.HTTPException, _UnreadResponse) as error:
+                # HTTPException: a reply that isn't valid HTTP (SPEC C7). _UnreadResponse: its lists of dropped and
+                # failed messages are lost. The API stores a resent capture once (SPEC A18); a resent identify merges
+                # the same traits again.
                 if attempt >= max_retries or self._remaining(deadline) <= 0:
                     if attempt >= max_retries:
                         self._circuit_open = True
                     raise
+                last_error = error
                 self._sleep(_backoff(attempt), deadline)
             else:
                 self._circuit_open = False
@@ -332,6 +340,7 @@ class Vexo:
                     return
                 # In place, so that a batch that fails later is reported with only the messages the API didn't confirm.
                 batch[:] = failed
+                last_error = None
                 self._sleep(_backoff(attempt), deadline)
             attempt += 1
 
@@ -366,13 +375,13 @@ class Vexo:
     def _sleep(self, seconds, deadline=None):
         self._interrupt.wait(min(seconds, self._remaining(deadline)))
 
-    def _track(self, connection):
-        self._connection = connection
+    def _track(self, sock):
+        self._socket = sock
 
     def _abort(self):
-        """End the worker's backoff wait and abort its request in flight."""
+        """End the worker's backoff wait and abort its request in flight, including the read of its response."""
         self._interrupt.set()
-        sock = self._connection and self._connection.sock
+        sock = self._socket
         if sock:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -381,18 +390,25 @@ class Vexo:
 
 
 class _TrackConnections:
-    """A urllib handler mixin that passes each HTTP connection it opens to `track`."""
+    """A urllib handler mixin that passes the socket of each HTTP connection it opens to `track`.
+
+    urllib closes the connection's socket once the response headers arrive (it sends Connection: close), and the
+    response goes on reading the body through it, so the socket is what an abort must shut down.
+    """
 
     def __init__(self, track):
         super().__init__()
         self._track = track
 
     def do_open(self, http_class, request, **kwargs):
-        def connection(*args, **connection_kwargs):
-            opened = http_class(*args, **connection_kwargs)
-            self._track(opened)
-            return opened
-        return super().do_open(connection, request, **kwargs)
+        track = self._track
+
+        class Tracked(http_class):
+            def connect(self):
+                super().connect()
+                track(self.sock)
+
+        return super().do_open(Tracked, request, **kwargs)
 
 
 class _TrackedHTTPHandler(_TrackConnections, urllib.request.HTTPHandler):

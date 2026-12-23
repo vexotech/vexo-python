@@ -4,7 +4,7 @@ Send events and identifies to [Vexo](https://vexo.co) from your Python backend: 
 
 - Zero runtime dependencies (Python 3.8 or later; `urllib` and `threading` from the standard library).
 - Batches messages on a background thread, flushes on size and on an interval, and flushes when the process exits, within a deadline.
-- Retries network errors, `429`, and `5xx` responses (and the messages the API reports as `failed`) with exponential backoff, and honors `Retry-After`.
+- Retries network errors (including a reply that isn't valid HTTP), `429`, and `5xx` responses (and the messages the API reports as `failed`) with exponential backoff, and honors `Retry-After`.
 - Keeps each request under the API's 5 MB body limit, and is safe to create before a fork (gunicorn `--preload`, `multiprocessing`, Celery prefork).
 
 ## Install
@@ -31,7 +31,7 @@ vexo.capture("user@example.com", "purchase_completed", {"amount": 49.9, "currenc
 vexo.shutdown()
 ```
 
-`capture()` and `identify()` only queue the message, so they never block a request. The client calls `shutdown()` when the process exits normally (at interpreter exit), and sends its queue when a `multiprocessing` child process, such as a `Pool` worker, ends normally (see [Forked workers](#forked-workers)). If your process is killed without a normal exit (for example, `SIGKILL`), queued messages are lost. `shutdown()` gives up after `shutdown_timeout` seconds: it aborts the request in flight and any retry wait, and reports what wasn't sent to `on_error`.
+`capture()` and `identify()` only queue the message, so they never block a request. The client calls `shutdown()` when the process exits normally (at interpreter exit), and sends its queue when a `multiprocessing` child process, such as a `Pool` worker, ends normally (see [Forked workers](#forked-workers)). If your process is killed without a normal exit (for example, `SIGKILL`), queued messages are lost. `shutdown()` gives up after `shutdown_timeout` seconds: it aborts the request in flight and any retry wait, and reports what wasn't sent to `on_error`. When the deadline ends a retry wait, the batch is reported with what its last attempt got, such as a `429` or `5xx` status.
 
 Copy your app's API key from the app's [settings](https://docs.vexo.co/settings/app-settings/app-general-information) in the Vexo dashboard. It's the same key your app SDK uses, so it isn't a secret; see [Security](https://docs.vexo.co/server-side/capture#security).
 

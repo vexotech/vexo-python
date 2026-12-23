@@ -26,9 +26,11 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 HAS_PANDAS = importlib.util.find_spec("pandas") is not None
 HAS_MULTIPROCESS = importlib.util.find_spec("multiprocess") is not None
-# FakeApi payloads: send the headers and part of the body, then close the connection, or stall for 2 seconds.
+# FakeApi payloads: send the headers and part of the body, then close the connection, or stall for 2 seconds; or
+# answer with a line that isn't HTTP.
 BREAK_OFF = object()
 STALL = object()
+NOT_HTTP = object()
 # The client a Pool task uses: inherited through fork, or created in the child by _create_pool_client.
 _pool_client = None
 
@@ -111,6 +113,10 @@ class FakeApi:
                 api.requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
                 status, headers, payload = api.responses.pop(0) if api.responses else (200, {}, None)
                 time.sleep(api.delay)
+                if payload is NOT_HTTP:
+                    self.wfile.write(b"garbage\r\n\r\n")
+                    self.close_connection = True
+                    return
                 if payload is BREAK_OFF or payload is STALL:
                     self.send_response(status)
                     self.send_header("Content-Length", "100")
@@ -218,8 +224,12 @@ class VexoTest(unittest.TestCase):
         # 1096707882.534 * 1000 is 1096707882533.9999 as a float.
         vexo = self.client()
         vexo.capture("u", "e", timestamp=datetime(2004, 10, 2, 9, 4, 42, 534000, tzinfo=timezone.utc))
+        # The digits below the millisecond are dropped, toward the past, as in the ISO form (M11).
+        vexo.capture("u", "e", timestamp=datetime(2026, 11, 7, 12, 0, 0, 999500, tzinfo=timezone.utc))
+        vexo.capture("u", "e", timestamp=datetime(1969, 12, 31, 23, 59, 59, 999500, tzinfo=timezone.utc))
         vexo.flush()
-        self.assertEqual(self.api.requests[0]["body"]["batch"][0]["timestamp"], 1096707882534)
+        self.assertEqual([m["timestamp"] for m in self.api.requests[0]["body"]["batch"]],
+                         [1096707882534, 1794052800999, -1])
 
     def test_sends_a_datetime_subclass_that_subtracts_to_a_type_of_its_own(self):
         class OwnArithmetic(datetime):
@@ -311,8 +321,16 @@ class VexoTest(unittest.TestCase):
 
     def test_an_on_error_that_calls_flush_does_not_deadlock(self):
         vexo = self.client([(400, {}, None)], shutdown_timeout=1, flush_at=1)
-        # Only the 400 flushes: a regression then fails the join below instead of hanging the cleanup's report.
-        vexo.on_error = lambda error: (self.errors.append(error), getattr(error, "status", None) == 400 and vexo.flush())
+        sent_when_flush_returned = []
+
+        def on_error(error):
+            self.errors.append(error)
+            # Only the 400 flushes: a regression then fails the join below instead of hanging the cleanup's report.
+            if getattr(error, "status", None) == 400:
+                vexo.flush()
+                sent_when_flush_returned.append(len(self.api.requests))
+
+        vexo.on_error = on_error
         vexo.capture("u", "rejected")
         vexo.capture("u", "next")
         flusher = threading.Thread(target=vexo.flush, daemon=True)
@@ -320,8 +338,17 @@ class VexoTest(unittest.TestCase):
         flusher.join(5)
         self.assertFalse(flusher.is_alive(), "flush() deadlocked in on_error")
         self.assertEqual([getattr(e, "status", None) for e in self.errors], [400])
+        # flush() returned at once, without sending the next batch itself.
+        self.assertEqual(sent_when_flush_returned, [1])
         # The send that on_error interrupted went on with the next batch.
         self.assertEqual([r["body"]["batch"][0]["event"] for r in self.api.requests], ["rejected", "next"])
+
+    def test_retries_a_reply_that_is_not_http(self):
+        vexo = self.client([(200, {}, NOT_HTTP)])
+        vexo.capture("u", "e")
+        vexo.flush()
+        self.assertEqual(len(self.api.requests), 2)
+        self.assertEqual(self.errors, [])
 
     def test_an_app_module_named_multiprocess_does_not_stop_the_client(self):
         with mock.patch.dict(sys.modules, {"multiprocess": type(sys)("multiprocess")}):
@@ -370,6 +397,22 @@ class VexoTest(unittest.TestCase):
                     os._exit(0)
                 os.waitpid(pid, 0)
         self.assertEqual(len(multiprocessing.util._afterfork_registry), registered)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_a_forked_child_does_not_abort_the_parents_request_in_flight(self):
+        vexo = self.client(delay=1, flush_at=1)
+        vexo.capture("u", "a")
+        self.wait_for_requests(1)  # the parent's worker waits for the response, on a socket the child inherits
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            pid = os.fork()
+            if pid == 0:
+                vexo._abort()  # what the child's shutdown does at its deadline
+                os._exit(0)
+            os.waitpid(pid, 0)
+        vexo.flush()
+        self.assertEqual(len(self.api.requests), 1)
+        self.assertEqual(self.errors, [])
 
     def test_an_exit_send_cut_off_at_its_deadline_leaves_the_circuit_closed(self):
         # The API accepts the connection and never answers, so the request times out at the exit send's deadline.
@@ -582,6 +625,24 @@ class VexoTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1.5)
         self.assertEqual([m["event"] for e in self.errors for m in getattr(e, "batch", [])], ["a"])
 
+    def test_shutdown_aborts_the_workers_body_read_in_flight_at_the_deadline(self):
+        cases = (("200", 200, "vexo: batch sent, but its HTTP 200 response couldn't be read: "),
+                 ("503", 503, "vexo: batch rejected with HTTP 503: (body cut off: "))
+        for name, status, message in cases:
+            with self.subTest(status=name):
+                vexo = self.client([(status, {}, STALL)], flush_at=1, timeout=30, shutdown_timeout=0.5)
+                vexo.capture("u", "a")
+                self.wait_for_requests(1)
+                time.sleep(0.1)  # the worker has the headers and waits for the rest of the body (STALL: 2 s)
+
+                started = time.monotonic()
+                vexo.shutdown()
+
+                self.assertLess(time.monotonic() - started, 1.5)
+                self.assertEqual(len(self.errors), 1)
+                self.assertTrue(str(self.errors[0]).startswith(message), self.errors[0])
+                self.assertEqual([m["event"] for m in self.errors[0].batch], ["a"])
+
     def test_shutdown_ends_the_workers_backoff_wait_at_the_deadline(self):
         vexo = self.client([(503, {"Retry-After": "30"}, {"success": False})], flush_at=1, shutdown_timeout=0.5)
         vexo.capture("u", "a")
@@ -594,6 +655,8 @@ class VexoTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 1.5)
         self.assertEqual(len(self.api.requests), 1)
         self.assertEqual([m["event"] for e in self.errors for m in getattr(e, "batch", [])], ["a"])
+        # The report is what the attempt got (SPEC C17).
+        self.assertEqual([getattr(e, "status", None) for e in self.errors], [503])
 
     def test_drops_a_message_with_nan_or_infinity_at_enqueue(self):
         vexo = self.client()
@@ -824,13 +887,22 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(str(self.errors[1]), "vexo: shutdown deadline reached; 2 message(s) dropped")
 
     def test_the_exit_send_ends_its_retry_wait_at_its_deadline(self):
-        # Each cause is retried after a wait of at least 0.5 s; the exit send has 0.1 s.
+        # Each cause is retried after a wait of at least 0.5 s; the exit send has 0.1 s. The report is what the last
+        # attempt got (SPEC C17), except after a resend of failed messages, which the API didn't store.
         failed = {"success": True, "code": 200, "data": {"accepted": 0, "dropped": [],
                                                          "failed": [{"index": 0, "reason": "retry"}]}}
-        causes = (("HTTP 503", [(503, {"Retry-After": "5"}, None)]), ("failed message", [(200, {}, failed)]))
-        for cause, responses in causes:
+        not_sent = "vexo: shutdown deadline reached before the batch was sent"
+        causes = (("HTTP 503", [(503, {"Retry-After": "5"}, None)], "vexo: batch rejected with HTTP 503: "),
+                  ("cut-off 2xx", [(200, {}, BREAK_OFF)], "vexo: batch sent, but its HTTP 200 response couldn't be read: "),
+                  ("failed message", [(200, {}, failed)], not_sent),
+                  # The resend's wait is at least 1 s; the 503 before it doesn't count any more.
+                  ("failed message after a 503", [(503, {"Retry-After": "0"}, None), (200, {}, failed)], not_sent))
+        for cause, responses, message in causes:
             with self.subTest(cause=cause):
-                self.assert_exit_send_ends_its_retry_wait(self.client(responses=responses, shutdown_timeout=0.1))
+                # Long enough for two requests on a loaded machine in the last case.
+                timeout = 0.5 if len(responses) > 1 else 0.1
+                self.assert_exit_send_ends_its_retry_wait(self.client(responses=responses, shutdown_timeout=timeout),
+                                                          message)
         with self.subTest(cause="refused connection"):
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
@@ -839,14 +911,15 @@ class VexoTest(unittest.TestCase):
             vexo = Vexo("test-key", host="http://127.0.0.1:%d" % port, flush_interval=60, shutdown_timeout=0.1,
                         on_error=self.errors.append)
             self.addCleanup(vexo.shutdown)
-            self.assert_exit_send_ends_its_retry_wait(vexo)
+            self.assert_exit_send_ends_its_retry_wait(vexo, "<urlopen error ")
 
-    def assert_exit_send_ends_its_retry_wait(self, vexo):
+    def assert_exit_send_ends_its_retry_wait(self, vexo, message):
         vexo.capture("u", "e")
         started = time.monotonic()
         vexo._send_queue_by_deadline()
-        self.assertLess(time.monotonic() - started, 0.4)
-        self.assertEqual([str(e) for e in self.errors], ["vexo: shutdown deadline reached before the batch was sent"])
+        self.assertLess(time.monotonic() - started, vexo.shutdown_timeout + 0.3)
+        self.assertEqual(len(self.errors), 1)
+        self.assertTrue(str(self.errors[0]).startswith(message), self.errors[0])
 
     def test_the_exit_send_reports_the_timeout_it_gives_up_on_at_its_deadline(self):
         # The API accepts the connection and never answers, so the request times out at the deadline.
