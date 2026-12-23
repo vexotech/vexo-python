@@ -165,7 +165,8 @@ class Vexo:
         self._wake.set()
         if self._draining_thread == threading.get_ident():
             # on_error called shutdown() while this thread sends the queue: it can't wait for itself, so that send
-            # goes on, by this deadline.
+            # goes on, by this deadline. Past it no request starts, so the abort can only reach one under way.
+            self._abort_after()
             return
         if self._worker.is_alive():
             self._worker.join(self._remaining())
@@ -344,11 +345,16 @@ class Vexo:
             try:
                 result = self._post(batch, deadline)
             except urllib.error.HTTPError as error:
-                detail = _error_body(error)
                 if 300 <= error.code < 400:
+                    error.close()  # its body isn't reported, so a body that stalls mustn't hold the send up
                     location = error.headers.get("Location")
                     detail = "the SDK doesn't follow redirects; check the host setting" + (
                         " (Location: %s)" % location if location else "")
+                else:
+                    detail = _error_body(error)
+                    if self._aborted_this_request():
+                        # A body that ends when the connection closes looks complete when the abort closes it.
+                        detail = "(body cut off: shutdown deadline reached)"
                 retryable = error.code == 429 or error.code >= 500
                 rejected = VexoError("vexo: batch rejected with HTTP %d: %s" % (error.code, detail), status=error.code)
                 if not retryable or attempt >= max_retries or self._remaining(deadline) <= 0:
@@ -366,7 +372,7 @@ class Vexo:
                 # the same traits again.
                 if not isinstance(error, _UnreadResponse) and self._aborted_this_request():
                     # The deadline's abort ended it, which would read as the API closing the connection.
-                    raise VexoError("vexo: batch not sent: the shutdown deadline cut the request off") from error
+                    raise VexoError("vexo: shutdown deadline reached before the API answered") from error
                 if attempt >= max_retries or self._remaining(deadline) <= 0:
                     # Retries used up on the API's failures open it (SPEC C13). A last attempt that the deadline cut
                     # off, whether waiting for the headers or reading the body, says nothing about the API.

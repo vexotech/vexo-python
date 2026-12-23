@@ -742,6 +742,37 @@ class VexoTest(unittest.TestCase):
             "vexo: the client is shut down; message dropped",
             "vexo: the client is shut down; message dropped"]])
 
+    def test_shutdown_called_from_on_error_aborts_the_send_in_progress_at_its_deadline(self):
+        # A body that keeps arriving: each byte arrives within `timeout`, which bounds only each read.
+        self.api = FakeApi([(400, {}, None), (200, {}, DRIP)])
+        self.addCleanup(self.api.close)
+        errors = []
+
+        def on_error(error):
+            errors.append(error)
+            if len(errors) == 1:
+                vexo.capture("u", "b")
+                vexo.shutdown()
+
+        vexo = Vexo("test-key", host=self.api.host, flush_at=1, flush_interval=60, timeout=5, shutdown_timeout=0.5,
+                    on_error=on_error)
+        self.addCleanup(vexo.shutdown)
+        vexo.capture("u", "a")
+        vexo._worker.join(3)  # the deadline, 0.5 s, and the abort's grace, 0.5 s, with room for a loaded machine
+        self.assertFalse(vexo._worker.is_alive())
+        self.assertEqual(self.batches(), [["a"], ["b"]])
+        self.assertTrue(str(errors[-1]).startswith("vexo: batch sent, but its HTTP 200 response couldn't be read"))
+
+    def test_does_not_read_the_body_of_a_redirect(self):
+        # Only its status and Location go in the report, so a body that stalls mustn't hold the send up.
+        vexo = self.client([(307, {"Location": "/v1/batch"}, STALL)], timeout=5)
+        vexo.capture("u", "a")
+        started = time.monotonic()
+        vexo.flush()
+        self.assertLess(time.monotonic() - started, 1.5)  # STALL holds the rest of the body for 2 s
+        self.assertEqual([str(e) for e in self.errors], ["vexo: batch rejected with HTTP 307: the SDK doesn't follow "
+                                                         "redirects; check the host setting (Location: /v1/batch)"])
+
     def test_shutdown_returns_at_its_deadline_when_on_error_raises(self):
         # Reaching on_error directly, the report of what's dropped at the deadline would end the worker or make
         # shutdown() raise.
@@ -889,7 +920,8 @@ class VexoTest(unittest.TestCase):
                  # Cut off, a body that ends when the connection closes looks complete: it isn't (SPEC C25).
                  ("200, framed by close", 200, STALL_UNFRAMED,
                   "vexo: batch sent, but its HTTP 200 response couldn't be read: "),
-                 ("503", 503, STALL, "vexo: batch rejected with HTTP 503: (body cut off: "))
+                 ("503", 503, STALL, "vexo: batch rejected with HTTP 503: (body cut off: "),
+                 ("503, framed by close", 503, STALL_UNFRAMED, "vexo: batch rejected with HTTP 503: (body cut off: "))
         for name, status, payload, message in cases:
             with self.subTest(status=name):
                 vexo = self.client([(status, {}, payload)], flush_at=1, timeout=30, shutdown_timeout=0.5)
@@ -1025,7 +1057,7 @@ class VexoTest(unittest.TestCase):
         with mock.patch("socket.create_connection", slow_connect):
             vexo.shutdown()
         self.assertEqual([str(error) for error in self.errors],
-                         ["vexo: batch not sent: the shutdown deadline cut the request off"])
+                         ["vexo: shutdown deadline reached before the API answered"])
         self.assertEqual([m["event"] for m in self.errors[0].batch], ["a"])
 
     def test_reports_each_batch_at_once_without_a_request_when_the_host_is_not_an_http_or_https_url(self):

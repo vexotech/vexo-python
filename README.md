@@ -86,7 +86,7 @@ def handler(event, context):
 
 ### `vexo.capture(distinct_id, event, properties=None, timestamp=None, message_id=None)`
 
-Queues an event. `timestamp` is a `datetime` (a naive one is read as UTC) or a pandas `Timestamp`, a NumPy `datetime64`, an ISO 8601 string with an offset, or epoch milliseconds as a number (NumPy's numbers and `Decimal` included), and defaults to the time you call `capture()`. Each of these but a string is sent as integer epoch milliseconds; a NumPy `timedelta64` isn't a time, so it's sent as its string form, which the API rejects. `message_id` defaults to a random UUID; pass your own, such as an order ID, so that Vexo stores the event once even when your code sends it twice.
+Queues an event. `timestamp` is a `datetime` (a naive one is read as UTC) or a pandas `Timestamp`, a `date` (midnight UTC), a NumPy `datetime64`, an ISO 8601 string with an offset, or epoch milliseconds as a number (NumPy's numbers and `Decimal` included), and defaults to the time you call `capture()`. Each of these but a string is sent as integer epoch milliseconds; a NumPy `timedelta64` isn't a time, so it's sent as its string form, which the API rejects. `message_id` defaults to a random UUID; pass your own, such as an order ID, so that Vexo stores the event once even when your code sends it twice.
 
 ### `vexo.identify(distinct_id, traits=None)`
 
@@ -116,6 +116,8 @@ Every message carries a `messageId`, so a retried batch is stored once.
 ```bash
 python3 -m unittest
 ```
+
+The NumPy, pandas, and `multiprocess` tests are skipped unless those packages are installed, as CI installs them: `python3 -m pip install numpy pandas multiprocess`.
 
 ## License
 
