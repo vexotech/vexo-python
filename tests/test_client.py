@@ -252,17 +252,24 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(len(self.api.requests), 1)
         self.assertEqual(self.errors, [])
 
-    def test_strips_whitespace_around_the_host(self):
-        # As a .env file can leave it. The space after the slash would otherwise land in the path.
+    def test_strips_whitespace_and_trailing_slashes_around_the_host_in_any_mix(self):
+        # As a .env file can leave it. A space left at the end would otherwise land in the path.
         api = FakeApi()
         self.addCleanup(api.close)
         self.errors = []
-        vexo = Vexo("test-key", host=" %s/ \n" % api.host, flush_interval=60, on_error=self.errors.append)
-        self.addCleanup(vexo.shutdown)
-        vexo.capture("u", "e")
-        vexo.flush()
-        self.assertEqual([r["path"] for r in api.requests], ["/v1/batch"])
+        for host in [" %s/ \n" % api.host, "%s /" % api.host]:
+            vexo = Vexo("test-key", host=host, flush_interval=60, on_error=self.errors.append)
+            vexo.capture("u", "e")
+            vexo.shutdown()
+        self.assertEqual([r["path"] for r in api.requests], ["/v1/batch", "/v1/batch"])
         self.assertEqual(self.errors, [])
+
+    def test_takes_an_unset_empty_or_blank_host_as_the_default_host(self):
+        # An unset VEXO_HOST, or a VEXO_HOST= line in a .env file, say.
+        for host in [None, "", " \n"]:
+            vexo = Vexo("test-key", host=host, flush_interval=60)
+            self.addCleanup(vexo.shutdown)
+            self.assertEqual(vexo.host, "https://api.vexo.co", repr(host))
 
     def test_strips_whitespace_around_the_api_key(self):
         api = FakeApi()
@@ -871,7 +878,9 @@ class VexoTest(unittest.TestCase):
         started = time.monotonic()
         vexo.flush()
         self.assertLess(time.monotonic() - started, 0.5)
-        self.assertEqual([type(e).__name__ for e in self.errors], ["InvalidURL"])
+        self.assertEqual([str(e) for e in self.errors],
+                         ["vexo: batch not sent: host must be an http or https URL without a user name or password; "
+                          "check the host setting"])
 
     def test_sends_again_only_the_messages_the_server_reports_as_failed(self):
         failed = {"success": True, "code": 200, "data": {"accepted": 1, "dropped": [], "failed": [{"index": 1, "reason": "retry"}]}}

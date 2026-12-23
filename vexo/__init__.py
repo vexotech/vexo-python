@@ -65,7 +65,9 @@ class Vexo:
         if not api_key:
             raise ValueError("vexo: an API key is required")
         self.api_key = api_key
-        self.host = host.strip().rstrip("/")  # whitespace, as a .env file can leave, would land in the path
+        # Whitespace and slashes at the end, in any mix, as a .env file can leave them, would land in the path; a host
+        # that's empty once they're removed, or None (an unset environment variable), selects the default (SPEC W3).
+        self.host = str(host or "").strip().rstrip("/ \t\n\r\v\f") or DEFAULT_HOST
         self.flush_at = max(1, min(flush_at, MAX_BATCH_SIZE))
         self.flush_interval = flush_interval
         self.max_retries = max_retries
@@ -363,8 +365,9 @@ class Vexo:
                 last_error = rejected
                 wait = _retry_after(error)
                 self._sleep(_backoff(attempt) if wait is None else wait, deadline)
-            except http.client.InvalidURL:
-                raise
+            except http.client.InvalidURL as error:
+                # A host that urlsplit accepts and http.client refuses (a space in its name) isn't a network error (W3).
+                raise VexoError(_BAD_HOST) from error
             except (urllib.error.URLError, OSError, http.client.HTTPException, _UnreadResponse) as error:
                 # HTTPException: a reply that isn't valid HTTP (SPEC C7). _UnreadResponse: its lists of dropped and
                 # failed messages are lost. The API stores a resent capture once (SPEC A18); a resent identify merges
