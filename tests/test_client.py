@@ -1,3 +1,4 @@
+from tests import loopback_only  # first: no test may connect beyond this machine
 import errno
 import http.client
 import importlib.util
@@ -24,6 +25,8 @@ from unittest import mock
 from vexo import Vexo, VexoError
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# A child process's PYTHONPATH: the package, and the site file that loads the loopback-only guard.
+CHILD_PATH = os.pathsep.join([ROOT, os.path.join(ROOT, "tests", "child_site")])
 # Optional packages that some tests use; CI installs them.
 HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 HAS_PANDAS = importlib.util.find_spec("pandas") is not None
@@ -245,6 +248,33 @@ class VexoTest(unittest.TestCase):
         own, generated = (m["messageId"] for m in self.api.requests[0]["body"]["batch"])
         self.assertEqual(own, "order-1234-paid")
         self.assertEqual(len(generated), 36)
+
+    def test_the_loopback_only_guard_refuses_a_connection_to_a_vexo_host_before_it_is_made(self):
+        # The canary: without the guard, this would reach production. Each way a test can connect is refused with the
+        # guard's message, in this process and in a child; the attempts here are taken so that they don't fail the run.
+        message = "loopback-only guard: a test tried to connect to api.vexo.co; "
+        self.errors = []
+        vexo = Vexo("test-key", host="https://api.vexo.co", flush_interval=60, max_retries=0,
+                    on_error=self.errors.append)
+        self.addCleanup(vexo.shutdown)
+        vexo.capture("u", "a")
+        vexo.flush()
+        self.assertEqual(len(self.errors), 1)
+        self.assertIn(message, str(self.errors[0]))
+        for connect in (lambda: socket.getaddrinfo("api.vexo.co", 443),
+                        lambda: socket.create_connection(("api.vexo.co", 443), timeout=1),
+                        lambda: socket.socket().connect(("api.vexo.co", 443)),
+                        lambda: socket.socket().connect_ex(("api.vexo.co", 443))):
+            with self.assertRaisesRegex(OSError, message):
+                connect()
+        self.assertEqual(len(loopback_only.take_refused()), 5)
+
+        # A child the guard refuses fails, even when it catches the error.
+        script = "import socket\ntry:\n    socket.getaddrinfo('api.vexo.co', 443)\nexcept OSError:\n    pass\n"
+        child = subprocess.run([sys.executable, "-c", script], env=dict(os.environ, PYTHONPATH=CHILD_PATH),
+                               capture_output=True, text=True, timeout=30)
+        self.assertEqual(child.returncode, 1, child.stderr)
+        self.assertIn(message, child.stderr)
 
     def test_reports_a_2xx_whose_body_is_not_the_apis_once_without_changing_the_circuit(self):
         # A proxy's or a web server's page may have passed the batch on: it's reported, not retried, and the circuit is
@@ -1584,7 +1614,7 @@ class VexoTest(unittest.TestCase):
                 pool.close()
                 pool.join()
         ''')
-        env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*")
+        env = dict(os.environ, PYTHONPATH=CHILD_PATH, no_proxy="*")
         subprocess.run([sys.executable, "-c", script, self.api.host], env=env, check=True, timeout=60)
         events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
         self.assertEqual(events, ["first", "second"])
@@ -1791,7 +1821,7 @@ class VexoTest(unittest.TestCase):
                 child.start()
                 child.join()
         ''')
-        env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*")
+        env = dict(os.environ, PYTHONPATH=CHILD_PATH, no_proxy="*")
         result = subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=30, capture_output=True,
                                 text=True)
         self.assertEqual(result.stdout.splitlines(), ["vexo: the client is shut down; message dropped"])
@@ -1860,7 +1890,7 @@ class VexoTest(unittest.TestCase):
                 child.start()
                 child.join()
         ''')
-        env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*")
+        env = dict(os.environ, PYTHONPATH=CHILD_PATH, no_proxy="*")
         result = subprocess.run([sys.executable, "-c", script, then], env=env, check=True, timeout=30,
                                 capture_output=True, text=True)
         self.assertEqual(result.stdout.splitlines(), ["on_error"])
@@ -1885,7 +1915,7 @@ class VexoTest(unittest.TestCase):
                 pool.close()
                 pool.join()
         ''')
-        env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*", VEXO_TEST_HOST=self.api.host)
+        env = dict(os.environ, PYTHONPATH=CHILD_PATH, no_proxy="*", VEXO_TEST_HOST=self.api.host)
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "forkserver_pool.py")
             with open(path, "w") as file:
@@ -1911,7 +1941,7 @@ class VexoTest(unittest.TestCase):
             os.waitpid(pid, 0)
             vexo.capture("parent", "from_parent")
         ''')
-        env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*")
+        env = dict(os.environ, PYTHONPATH=CHILD_PATH, no_proxy="*")
         subprocess.run([sys.executable, "-c", script, self.api.host], env=env, check=True, timeout=30)
         events = sorted(m["event"] for r in self.api.requests for m in r["body"]["batch"])
         self.assertEqual(events, ["from_child", "from_parent"])
@@ -1936,7 +1966,7 @@ class VexoTest(unittest.TestCase):
                             on_error=lambda error: print("on_error"))
             vexo.capture("u", "event")
         ''')
-        env = dict(os.environ, PYTHONPATH=ROOT, no_proxy="*")
+        env = dict(os.environ, PYTHONPATH=CHILD_PATH, no_proxy="*")
         result = subprocess.run([sys.executable, "-c", script], env=env, check=True, timeout=30, capture_output=True,
                                 text=True)
         self.assertEqual(result.stdout.splitlines(), ["shutdown", "on_error", "hook closed"])
