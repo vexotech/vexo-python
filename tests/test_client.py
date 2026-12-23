@@ -220,18 +220,33 @@ class VexoTest(unittest.TestCase):
         vexo.flush()
         self.assertEqual(self.api.requests[0]["body"]["batch"][0]["timestamp"], 1096707882534)
 
+    def test_sends_a_datetime_subclass_that_subtracts_to_a_type_of_its_own(self):
+        class OwnArithmetic(datetime):
+            # Like pendulum's DateTime, whose difference is an Interval that a timedelta can't divide.
+            def __sub__(self, other):
+                return object()
+
+        vexo = self.client()
+        vexo.capture("u", "e", timestamp=OwnArithmetic(2026, 11, 7, 12, 0, 0, 123000, tzinfo=timezone.utc))
+        vexo.flush()
+        self.assertEqual([m["timestamp"] for m in self.api.requests[0]["body"]["batch"]], [1794052800123])
+        self.assertEqual(self.errors, [])
+
     @unittest.skipUnless(HAS_NUMPY, "needs numpy")
     def test_sends_numpy_times_as_times(self):
         import numpy as np
         vexo = self.client()
-        vexo.capture("u", "datetime64", {"at": np.datetime64("2026-11-07T12:00:00.123456")},
+        vexo.capture("u", "datetime64", {"at": np.datetime64("2026-11-07T12:00:00.123456"), "day": np.datetime64("2026-11-07"),
+                                         "month": np.datetime64("2026-11")},
                      timestamp=np.datetime64("2026-11-07T12:00:00.123"))
         vexo.capture("u", "int64", timestamp=np.int64(1794052800123))
         vexo.capture("u", "decimal", timestamp=Decimal("1794052800123"))
+        # A timedelta64 is a NumPy integer but not a time: it's sent as its string form, which the API rejects.
+        vexo.capture("u", "timedelta64", timestamp=np.timedelta64(1794052800123, "ms"))
         vexo.flush()
         batch = self.api.requests[0]["body"]["batch"]
-        self.assertEqual([m["timestamp"] for m in batch], [1794052800123] * 3)
-        self.assertEqual(batch[0]["properties"], {"at": "2026-11-07T12:00:00.123Z"})
+        self.assertEqual([m["timestamp"] for m in batch], [1794052800123] * 3 + ["1794052800123 milliseconds"])
+        self.assertEqual(batch[0]["properties"], {"at": "2026-11-07T12:00:00.123Z", "day": "2026-11-07", "month": "2026-11-01"})
         self.assertEqual(self.errors, [])
 
     @unittest.skipUnless(HAS_NUMPY and HAS_PANDAS, "needs numpy and pandas")
@@ -260,7 +275,8 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(self.errors, [])
 
     def test_retries_a_5xx_whose_error_body_times_out(self):
-        vexo = self.client([(503, {"Retry-After": "0"}, STALL)], timeout=0.3)
+        # A timeout well above the time the status line takes on a loaded machine, and below STALL's 2 seconds.
+        vexo = self.client([(503, {"Retry-After": "0"}, STALL)], timeout=1)
         vexo.capture("u", "e")
         vexo.flush()
         self.assertEqual(len(self.api.requests), 2)
@@ -275,14 +291,36 @@ class VexoTest(unittest.TestCase):
         self.assertIn("body cut off", str(self.errors[0]))
 
     def test_an_on_error_that_calls_flush_does_not_deadlock(self):
-        vexo = self.client([(400, {}, None)], shutdown_timeout=1)
-        vexo.on_error = lambda error: (self.errors.append(error), vexo.flush())
-        vexo.capture("u", "e")
+        vexo = self.client([(400, {}, None)], shutdown_timeout=1, flush_at=1)
+        # Only the 400 flushes: a regression then fails the join below instead of hanging the cleanup's report.
+        vexo.on_error = lambda error: (self.errors.append(error), getattr(error, "status", None) == 400 and vexo.flush())
+        vexo.capture("u", "rejected")
+        vexo.capture("u", "next")
         flusher = threading.Thread(target=vexo.flush, daemon=True)
         flusher.start()
         flusher.join(5)
         self.assertFalse(flusher.is_alive(), "flush() deadlocked in on_error")
         self.assertEqual([getattr(e, "status", None) for e in self.errors], [400])
+        # The send that on_error interrupted went on with the next batch.
+        self.assertEqual([r["body"]["batch"][0]["event"] for r in self.api.requests], ["rejected", "next"])
+
+    def test_an_app_module_named_multiprocess_does_not_stop_the_client(self):
+        with mock.patch.dict(sys.modules, {"multiprocess": type(sys)("multiprocess")}):
+            vexo = self.client()
+        vexo.capture("u", "e")
+        vexo.flush()
+        self.assertEqual(len(self.api.requests), 1)
+
+    def test_a_5xx_cut_off_at_its_deadline_leaves_the_circuit_closed(self):
+        vexo = self.client([(503, {}, STALL), (500, {"Retry-After": "0"}, None)], shutdown_timeout=0.3)
+        vexo.capture("u", "cut_off")
+        vexo._send_queue_by_deadline()
+        self.assertEqual([getattr(e, "status", None) for e in self.errors], [503])
+        # The next batch still gets its retries.
+        vexo.capture("u", "next")
+        vexo.flush()
+        self.assertEqual([r["body"]["batch"][0]["event"] for r in self.api.requests], ["cut_off", "next", "next"])
+        self.assertEqual(len(self.errors), 1)
 
     def test_a_batch_that_uses_up_its_retries_on_network_errors_opens_the_circuit(self):
         with socket.socket() as probe:
@@ -453,6 +491,24 @@ class VexoTest(unittest.TestCase):
         self.assertEqual([m["event"] for m in self.api.requests[0]["body"]["batch"]], ["ok"])
         self.assertEqual(len(self.errors), 1)
         self.assertIn("JSON", str(self.errors[0]))
+
+    def test_reports_only_the_messages_still_unsent_when_a_resend_of_failed_messages_fails(self):
+        failed = {"success": True, "code": 200, "data": {"accepted": 1, "dropped": [], "failed": [{"index": 1, "reason": "retry"}]}}
+        vexo = self.client([(200, {}, failed), (500, {"Retry-After": "0"}, None)], max_retries=1)
+        vexo.capture("a", "stored")
+        vexo.capture("b", "failed_once")
+        vexo.flush()
+        self.assertEqual(len(self.api.requests), 2)
+        self.assertEqual([(e.status, [m["event"] for m in e.batch]) for e in self.errors], [(500, ["failed_once"])])
+
+    def test_does_not_retry_a_host_that_is_not_a_valid_url(self):
+        vexo = self.client(max_retries=3)
+        vexo.host = "http://127.0.0.1:80x"
+        vexo.capture("u", "e")
+        started = time.monotonic()
+        vexo.flush()
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual([type(e).__name__ for e in self.errors], ["InvalidURL"])
 
     def test_sends_again_only_the_messages_the_server_reports_as_failed(self):
         failed = {"success": True, "code": 200, "data": {"accepted": 1, "dropped": [], "failed": [{"index": 1, "reason": "retry"}]}}

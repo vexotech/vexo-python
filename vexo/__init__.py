@@ -1,6 +1,7 @@
 """Send server-side events and identifies to Vexo. Standard library only."""
 
 import atexit
+import calendar
 import functools
 import http.client
 import importlib
@@ -96,8 +97,12 @@ class Vexo:
             if name in self._exit_sends or name not in sys.modules:
                 continue
             self._exit_sends.add(name)
-            package, util = sys.modules[name], importlib.import_module(name + ".util")
-            if package.parent_process() is not None:
+            try:
+                package, util = sys.modules[name], importlib.import_module(name + ".util")
+                in_child = package.parent_process() is not None
+            except (ImportError, AttributeError):  # a module of the app's own with that name
+                continue
+            if in_child:
                 _shutdown_at_exit(self, util)
             util.register_after_fork(self, functools.partial(_shutdown_at_exit, util=util))
 
@@ -128,6 +133,9 @@ class Vexo:
 
     def flush(self):
         """Send everything queued, blocking until the queue is empty. Send failures go to on_error."""
+        if self._draining_thread == threading.get_ident():
+            # on_error called flush() while this thread sends the queue: that send goes on, with its own deadline.
+            return
         with self._send_lock:
             self._drain()
 
@@ -160,8 +168,8 @@ class Vexo:
     def _reset_state(self):
         self._queue = []
         self._lock = threading.Lock()
-        # Reentrant, because on_error runs while a batch is sent and may call flush().
-        self._send_lock = threading.RLock()
+        self._send_lock = threading.Lock()
+        self._draining_thread = None
         self._wake = threading.Event()
         self._interrupt = threading.Event()
         self._worker = threading.Thread(target=self._run, name="vexo-flush", daemon=True)
@@ -235,20 +243,24 @@ class Vexo:
 
     # Send the queue, or its first `limit` messages, until `deadline` (by default shutdown()'s), then drop the rest.
     def _drain(self, deadline=None, limit=None):
-        while limit is None or limit > 0:
-            if self._remaining(deadline) <= 0:
-                self._drop_queue(limit)
-                return
-            batch = self._next_batch(limit)
-            if not batch:
-                return
-            if limit is not None:
-                limit -= len(batch)
-            try:
-                self._send(batch, deadline)
-            except Exception as error:  # noqa: BLE001 -- every send failure is reported, never raised
-                error.batch = [message for message, _, _ in batch]
-                self.on_error(error)
+        self._draining_thread = threading.get_ident()
+        try:
+            while limit is None or limit > 0:
+                if self._remaining(deadline) <= 0:
+                    self._drop_queue(limit)
+                    return
+                batch = self._next_batch(limit)
+                if not batch:
+                    return
+                if limit is not None:
+                    limit -= len(batch)
+                try:
+                    self._send(batch, deadline)
+                except Exception as error:  # noqa: BLE001 -- every send failure is reported, never raised
+                    error.batch = [message for message, _, _ in batch]
+                    self.on_error(error)
+        finally:
+            self._draining_thread = None
 
     # Up to flush_at messages, and up to `limit`, that fit in one request body.
     def _next_batch(self, limit=None):
@@ -293,10 +305,9 @@ class Vexo:
                     raise VexoError("vexo: batch rejected with HTTP %d: %s" % (error.code, detail), status=error.code) from None
                 wait = _retry_after(error)
                 self._sleep(_backoff(attempt) if wait is None else wait, deadline)
-            except (urllib.error.URLError, OSError, http.client.HTTPException):
-                # HTTPException: a 2xx whose body breaks off (IncompleteRead), so its lists of dropped and failed
-                # messages are lost. The API stores a resent capture once (SPEC A18); a resent identify merges the same
-                # traits again.
+            except (urllib.error.URLError, OSError, http.client.IncompleteRead):
+                # IncompleteRead: a 2xx whose body breaks off, so its lists of dropped and failed messages are lost.
+                # The API stores a resent capture once (SPEC A18); a resent identify merges the same traits again.
                 if attempt >= max_retries or self._remaining(deadline) <= 0:
                     if attempt >= max_retries:
                         self._circuit_open = True
@@ -311,7 +322,8 @@ class Vexo:
                 if attempt >= max_retries or self._remaining(deadline) <= 0:
                     self._report(batch, result.get("failed"), "the server could not store")
                     return
-                batch = failed
+                # In place, so that a batch that fails later is reported with only the messages still unsent.
+                batch[:] = failed
                 self._sleep(_backoff(attempt), deadline)
             attempt += 1
 
@@ -427,22 +439,31 @@ def _timestamp(timestamp):
     numpy_ms = _numpy_epoch_ms(timestamp)
     if numpy_ms is not None:
         return numpy_ms
-    # numbers.Real includes NumPy's numbers; a Decimal isn't one. int() raises for NaN or infinity.
-    if isinstance(timestamp, (numbers.Real, Decimal)) and not isinstance(timestamp, bool):
+    # numbers.Real includes NumPy's numbers, and its timedelta64, which isn't a time; a Decimal isn't one. int() raises
+    # for NaN or infinity.
+    if isinstance(timestamp, (numbers.Real, Decimal)) and not isinstance(timestamp, bool) \
+            and not _is_numpy(timestamp, "timedelta64"):
         return int(timestamp)
     return timestamp
 
 
 def _epoch_ms(value):
-    """Epoch milliseconds of a date or datetime, in integer arithmetic: a float timestamp can be 1 ms early."""
+    """Epoch milliseconds of a date or datetime, in integer arithmetic: a float timestamp can be 1 ms early. Uses only
+    datetime's own methods, because a subclass (pendulum's, for one) can subtract to a type of its own."""
     if not isinstance(value, datetime):
         value = datetime(value.year, value.month, value.day)
-    return int((_utc(_a_time(value)) - EPOCH) // timedelta(milliseconds=1))
+    value = _utc(_a_time(value))
+    return calendar.timegm(value.utctimetuple()) * 1000 + value.microsecond // 1000
+
+
+def _is_numpy(value, name):
+    """Whether value is a NumPy scalar of the type `name`, without importing NumPy."""
+    return type(value).__module__ == "numpy" and type(value).__name__ == name
 
 
 def _numpy_epoch_ms(value):
     """Epoch milliseconds of a NumPy datetime64, or None for any other value."""
-    if type(value).__module__ != "numpy" or type(value).__name__ != "datetime64":
+    if not _is_numpy(value, "datetime64"):
         return None
     return int(_a_time(value).astype("datetime64[ms]").astype("int64"))
 
@@ -467,13 +488,16 @@ def _utc(value):
 def _json_value(value):
     """The JSON form of a value json.dumps can't encode, the same in every Vexo SDK (SPEC.md M11).
 
-    A datetime or a NumPy datetime64 becomes "2026-11-07T12:00:00.000Z", a Decimal plain decimal notation with all its
-    digits, and anything else (a date, a UUID) str(value). NaT raises ValueError.
+    A datetime or a NumPy datetime64 becomes "2026-11-07T12:00:00.000Z" (a datetime64 in days, weeks, months or years
+    "2026-11-07", like a date), a Decimal plain decimal notation with all its digits, and anything else (a date, a UUID)
+    str(value). NaT raises ValueError.
     """
     if isinstance(value, datetime):
         return _iso(value)
     numpy_ms = _numpy_epoch_ms(value)
     if numpy_ms is not None:
+        if value.dtype.name.endswith(("[D]", "[W]", "[M]", "[Y]")):
+            return str(value.astype("datetime64[D]"))
         return _iso(EPOCH + timedelta(milliseconds=numpy_ms))
     if isinstance(value, Decimal):
         if not value.is_finite():
