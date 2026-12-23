@@ -386,6 +386,10 @@ class Vexo:
     def _abort(self):
         """End the worker's backoff wait and abort its request in flight, including the read of its response."""
         self._interrupt.set()
+        self._abort_request()
+
+    def _abort_request(self):
+        """Abort the request in flight, including the read of its response."""
         sock = self._socket
         if sock:
             try:
