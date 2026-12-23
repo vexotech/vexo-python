@@ -86,7 +86,7 @@ def handler(event, context):
 
 ### `vexo.capture(distinct_id, event, properties=None, timestamp=None, message_id=None)`
 
-Queues an event. `timestamp` is a `datetime` (a naive one is read as UTC) or a pandas `Timestamp`, a NumPy `datetime64`, an ISO 8601 string with an offset, or epoch milliseconds as a number (NumPy's numbers and `Decimal` included), and defaults to the time you call `capture()`. Anything but a string is sent as integer epoch milliseconds. `message_id` defaults to a random UUID; pass your own, such as an order ID, so that Vexo stores the event once even when your code sends it twice.
+Queues an event. `timestamp` is a `datetime` (a naive one is read as UTC) or a pandas `Timestamp`, a NumPy `datetime64`, an ISO 8601 string with an offset, or epoch milliseconds as a number (NumPy's numbers and `Decimal` included), and defaults to the time you call `capture()`. Each of these but a string is sent as integer epoch milliseconds; a NumPy `timedelta64` isn't a time, so it's sent as its string form, which the API rejects. `message_id` defaults to a random UUID; pass your own, such as an order ID, so that Vexo stores the event once even when your code sends it twice.
 
 ### `vexo.identify(distinct_id, traits=None)`
 
@@ -94,7 +94,7 @@ Queues an identify. Traits merge into the person's existing traits; a trait set 
 
 ### `vexo.flush()`
 
-Sends everything queued, blocking until the queue is empty.
+Sends everything queued, blocking until the queue is empty. Called from `on_error` while that thread is sending, it returns at once, and the send in progress goes on.
 
 ### `vexo.shutdown()`
 
@@ -105,7 +105,7 @@ Stops the background thread and sends everything queued, for up to `shutdown_tim
 The client never raises from `capture()` or `identify()`. Failures go to `on_error`:
 
 - Values that JSON can't encode are sent as strings, in the form every Vexo SDK uses: a `datetime` or a NumPy `datetime64` as an ISO 8601 string in UTC, such as `2026-11-07T12:00:00.000Z` (a naive one is read as UTC), a `date`, or a NumPy `datetime64` in days or a longer unit, as `2026-11-07`, a `Decimal` in plain decimal notation with all its digits (`"0.00000015"`, never `"1.5E-7"`), and a `UUID` as `str()` gives it. A message that still can't be serialized (for example, a circular reference, a `NaN` or infinite float or `Decimal`, which the API rejects, or pandas or NumPy `NaT`) or that is over 5 MB is dropped when you queue it; the rest of the queue is unaffected. The same happens to a message whose `timestamp` isn't a time that can be sent as epoch milliseconds (a `NaN` or infinite `float` or `Decimal`, pandas or NumPy `NaT`, or a `datetime` outside the range of years 1 to 9999 in UTC), or that has an argument that raises when the SDK truth-tests it or converts it with `str()`, or a value in `properties` or `traits` whose `str()` raises; it arrives as a `VexoError` without `batch`.
-- A batch that still fails after the retries, or that the API rejects with a `4xx`, arrives as an exception with `batch` (its messages still unsent: any that the API dropped were reported before, with `dropped`); a `VexoError` also carries `status`. A `2xx` whose body breaks off counts as a network error, because its lists of dropped and failed messages are lost; any other status whose body breaks off or times out is handled by its status, and its message ends with `(body cut off: ...)`. After a network error, a `429`, or a `5xx` uses up a batch's retries, the next batches get a single attempt until a request succeeds, so an unreachable API doesn't hold up your process.
+- A batch that still fails after the retries, or that the API rejects with a `4xx`, arrives as an exception with `batch` (its messages that the API didn't confirm it stored: any that it dropped were reported before, with `dropped`); a `VexoError` also carries `status`. A `2xx` whose body can't be read counts as a network error, because its lists of dropped and failed messages are lost: after the retries it arrives as a `VexoError` without `status` whose message says the batch was sent, with the read error as its `__cause__`; any other status whose body breaks off or times out is handled by its status, and its message ends with `(body cut off: ...)`. After a network error, a `429`, or a `5xx` uses up a batch's retries, the next batches get a single attempt until a request succeeds, so an unreachable API doesn't hold up your process.
 - A message the API dropped (for example, properties over 64 KB) arrives as a `VexoError` with `dropped`, a list of `{"message", "reason"}`. Messages the API reports as `failed` are retried, and reported the same way if they still fail.
 - Messages still queued at the shutdown deadline arrive as one `VexoError` with `batch`.
 

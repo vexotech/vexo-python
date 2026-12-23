@@ -48,6 +48,10 @@ class VexoError(Exception):
         self.status = status
 
 
+class _UnreadResponse(VexoError):
+    """A 2xx whose body couldn't be read: a network error (SPEC C25), although the API took the batch."""
+
+
 class Vexo:
     """A client that queues messages and sends them in batches from a background thread."""
 
@@ -132,7 +136,10 @@ class Vexo:
         self._enqueue(message)
 
     def flush(self):
-        """Send everything queued, blocking until the queue is empty. Send failures go to on_error."""
+        """Send everything queued, blocking until the queue is empty. Send failures go to on_error.
+
+        Called from on_error while that thread is sending, it returns at once, and the send in progress goes on.
+        """
         if self._draining_thread == threading.get_ident():
             # on_error called flush() while this thread sends the queue: that send goes on, with its own deadline.
             return
@@ -305,9 +312,9 @@ class Vexo:
                     raise VexoError("vexo: batch rejected with HTTP %d: %s" % (error.code, detail), status=error.code) from None
                 wait = _retry_after(error)
                 self._sleep(_backoff(attempt) if wait is None else wait, deadline)
-            except (urllib.error.URLError, OSError, http.client.IncompleteRead):
-                # IncompleteRead: a 2xx whose body breaks off, so its lists of dropped and failed messages are lost.
-                # The API stores a resent capture once (SPEC A18); a resent identify merges the same traits again.
+            except (urllib.error.URLError, OSError, _UnreadResponse):
+                # _UnreadResponse: its lists of dropped and failed messages are lost. The API stores a resent capture
+                # once (SPEC A18); a resent identify merges the same traits again.
                 if attempt >= max_retries or self._remaining(deadline) <= 0:
                     if attempt >= max_retries:
                         self._circuit_open = True
@@ -322,7 +329,7 @@ class Vexo:
                 if attempt >= max_retries or self._remaining(deadline) <= 0:
                     self._report(batch, result.get("failed"), "the server could not store")
                     return
-                # In place, so that a batch that fails later is reported with only the messages still unsent.
+                # In place, so that a batch that fails later is reported with only the messages the API didn't confirm.
                 batch[:] = failed
                 self._sleep(_backoff(attempt), deadline)
             attempt += 1
@@ -336,7 +343,12 @@ class Vexo:
         })
         timeout = max(0.001, min(self.timeout, self._remaining(deadline)))
         with self._opener.open(request, timeout=timeout) as response:
-            return _response_data(response.read())
+            try:
+                body = response.read()
+            except (OSError, http.client.HTTPException) as error:
+                raise _UnreadResponse("vexo: batch sent, but its HTTP %d response couldn't be read: %s"
+                                      % (response.status, _reason(error))) from error
+        return _response_data(body)
 
     def _report(self, batch, results, what):
         if results:

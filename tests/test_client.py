@@ -1,3 +1,4 @@
+import http.client
 import importlib.util
 import json
 import multiprocessing
@@ -237,7 +238,8 @@ class VexoTest(unittest.TestCase):
         import numpy as np
         vexo = self.client()
         vexo.capture("u", "datetime64", {"at": np.datetime64("2026-11-07T12:00:00.123456"), "day": np.datetime64("2026-11-07"),
-                                         "month": np.datetime64("2026-11")},
+                                         "week": np.datetime64("2026-11-07", "W"), "month": np.datetime64("2026-11"),
+                                         "year": np.datetime64("2026")},
                      timestamp=np.datetime64("2026-11-07T12:00:00.123"))
         vexo.capture("u", "int64", timestamp=np.int64(1794052800123))
         vexo.capture("u", "decimal", timestamp=Decimal("1794052800123"))
@@ -246,7 +248,8 @@ class VexoTest(unittest.TestCase):
         vexo.flush()
         batch = self.api.requests[0]["body"]["batch"]
         self.assertEqual([m["timestamp"] for m in batch], [1794052800123] * 3 + ["1794052800123 milliseconds"])
-        self.assertEqual(batch[0]["properties"], {"at": "2026-11-07T12:00:00.123Z", "day": "2026-11-07", "month": "2026-11-01"})
+        self.assertEqual(batch[0]["properties"], {"at": "2026-11-07T12:00:00.123Z", "day": "2026-11-07", "week": "2026-11-05",
+                                                  "month": "2026-11-01", "year": "2026-01-01"})
         self.assertEqual(self.errors, [])
 
     @unittest.skipUnless(HAS_NUMPY and HAS_PANDAS, "needs numpy and pandas")
@@ -263,7 +266,8 @@ class VexoTest(unittest.TestCase):
         batch = self.api.requests[0]["body"]["batch"]
         self.assertEqual([(m.get("event"), m["timestamp"]) for m in batch], [("ok", 1794052800123)])
         self.assertEqual(len(self.errors), 4)
-        self.assertTrue(all(isinstance(e, VexoError) and "NaT" in str(e) for e in self.errors), self.errors)
+        self.assertTrue(all(isinstance(e, VexoError) and "NaT can't be sent as a time" in str(e) for e in self.errors),
+                        self.errors)
 
     def test_sends_a_batch_again_when_a_2xx_body_breaks_off(self):
         vexo = self.client([(200, {}, BREAK_OFF)])
@@ -273,6 +277,21 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(self.api.requests[1]["body"]["batch"][0]["messageId"],
                          self.api.requests[0]["body"]["batch"][0]["messageId"])
         self.assertEqual(self.errors, [])
+
+    def test_reports_a_2xx_whose_body_cant_be_read_as_sent(self):
+        for body, options, cause in [(BREAK_OFF, {}, http.client.IncompleteRead), (STALL, {"timeout": 1}, OSError)]:
+            with self.subTest(cause=cause.__name__):
+                vexo = self.client([(200, {}, body)], max_retries=0, **options)
+                vexo.capture("u", "e")
+                vexo.flush()
+                self.assertEqual(len(self.api.requests), 1)
+                self.assertEqual(len(self.errors), 1)
+                error = self.errors[0]
+                self.assertIsInstance(error, VexoError)
+                self.assertIsNone(error.status)
+                self.assertTrue(str(error).startswith("vexo: batch sent, but its HTTP 200 response couldn't be read: "), error)
+                self.assertIsInstance(error.__cause__, cause)
+                self.assertEqual(len(error.batch), 1)
 
     def test_retries_a_5xx_whose_error_body_times_out(self):
         # A timeout well above the time the status line takes on a loaded machine, and below STALL's 2 seconds.
@@ -312,7 +331,8 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(len(self.api.requests), 1)
 
     def test_a_5xx_cut_off_at_its_deadline_leaves_the_circuit_closed(self):
-        vexo = self.client([(503, {}, STALL), (500, {"Retry-After": "0"}, None)], shutdown_timeout=0.3)
+        # A deadline well above the time the status line takes on a loaded machine, and below STALL's 2 seconds.
+        vexo = self.client([(503, {}, STALL), (500, {"Retry-After": "0"}, None)], shutdown_timeout=1)
         vexo.capture("u", "cut_off")
         vexo._send_queue_by_deadline()
         self.assertEqual([getattr(e, "status", None) for e in self.errors], [503])
