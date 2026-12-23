@@ -252,6 +252,14 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(len(self.api.requests), 1)
         self.assertEqual(self.errors, [])
 
+    def test_rejects_a_host_that_is_not_an_http_or_https_url(self):
+        # urllib would send to an ftp:// or file:// host, or fail each request as if the network were down (SPEC W3).
+        for host in ("api.vexo.co", "localhost:8080", "ftp://api.vexo.co", "file:///tmp", "https://"):
+            with self.subTest(host):
+                with self.assertRaises(ValueError) as caught:
+                    Vexo("test-key", host=host)
+                self.assertEqual(str(caught.exception), "vexo: host must be an http or https URL, got %r" % host)
+
     def test_strips_whitespace_around_the_api_key(self):
         api = FakeApi()
         self.addCleanup(api.close)

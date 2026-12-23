@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -65,6 +66,10 @@ class Vexo:
             raise ValueError("vexo: an API key is required")
         self.api_key = api_key
         self.host = host.rstrip("/")
+        # urllib would send to an ftp:// or file:// host, or fail each request as if the network were down (SPEC W3).
+        parts = urllib.parse.urlsplit(self.host)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError("vexo: host must be an http or https URL, got %r" % host)
         self.flush_at = max(1, min(flush_at, MAX_BATCH_SIZE))
         self.flush_interval = flush_interval
         self.max_retries = max_retries
