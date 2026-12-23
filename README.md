@@ -75,12 +75,12 @@ def handler(event, context):
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `host` | `https://api.vexo.co` | API base URL. |
+| `host` | `https://api.vexo.co` | API base URL: an `http` or `https` URL. With any other value, each batch goes to `on_error` without being sent. |
 | `flush_at` | `100` | Send a batch when this many messages are queued (1 to 500). |
 | `flush_interval` | `10.0` | Send whatever is queued every this many seconds. `0` turns the timer off, so messages go out only on `flush_at`, `flush()`, and `shutdown()`. |
 | `max_retries` | `3` | Retries for network errors, `429`, and `5xx` responses. |
 | `max_queue_size` | `10000` | Messages kept in memory; new messages are dropped once it's full. |
-| `timeout` | `10.0` | Seconds each network operation may take: connecting, sending, or one read of the response. A response that keeps arriving slowly can take longer in total; `shutdown()` aborts it half a second after `shutdown_timeout`. |
+| `timeout` | `10.0` | Seconds each network operation may take: connecting, sending, or one read of the response. A response that keeps arriving slowly can take longer in total; `shutdown()` aborts it by half a second after `shutdown_timeout`. |
 | `shutdown_timeout` | `10.0` | How long `shutdown()` keeps sending, in seconds. |
 | `on_error` | log to the `vexo` logger | Called with send failures and with messages the server dropped. |
 

@@ -272,9 +272,10 @@ class VexoTest(unittest.TestCase):
         # The digits below the millisecond are dropped, toward the past, as in the ISO form (M11).
         vexo.capture("u", "e", timestamp=datetime(2026, 11, 7, 12, 0, 0, 999500, tzinfo=timezone.utc))
         vexo.capture("u", "e", timestamp=datetime(1969, 12, 31, 23, 59, 59, 999500, tzinfo=timezone.utc))
+        vexo.capture("u", "e", timestamp=date(2026, 11, 7))  # midnight UTC
         vexo.flush()
         self.assertEqual([m["timestamp"] for m in self.api.requests[0]["body"]["batch"]],
-                         [1096707882534, 1794052800999, -1])
+                         [1096707882534, 1794052800999, -1, 1794009600000])
 
     def test_sends_a_datetime_subclass_that_subtracts_to_a_type_of_its_own(self):
         class OwnArithmetic(datetime):
@@ -391,13 +392,15 @@ class VexoTest(unittest.TestCase):
     def test_does_not_follow_a_redirect_and_reports_it_without_changing_the_circuit(self):
         message = "vexo: batch rejected with HTTP %d: the SDK doesn't follow redirects; check the host setting"
         at = {"Location": "/v1/batch"}
-        cases = (("301", 301, at, None, message + " (Location: /v1/batch)"),
-                 ("308", 308, at, None, message + " (Location: /v1/batch)"),
-                 ("302 without a Location", 302, {}, None, message),
-                 # urllib's redirect handler would parse it, and raise ValueError.
-                 ("301 whose Location doesn't parse", 301, {"Location": "http://[::1"}, None,
-                  message + " (Location: http://[::1)"),
-                 ("307 whose body breaks off", 307, at, BREAK_OFF, message + " (Location: /v1/batch)"))
+        unparseable = {"Location": "http://[::1"}
+        # urllib follows a 301, 302 or 303 as a GET, and parses Location before it decides; each code has its own
+        # handler method.
+        cases = tuple((str(status), status, at, None, message + " (Location: /v1/batch)")
+                      for status in (301, 302, 303, 307, 308)) + tuple(
+            ("%d whose Location doesn't parse" % status, status, unparseable, None, message + " (Location: http://[::1)")
+            for status in (301, 307, 308)) + (
+            ("302 without a Location", 302, {}, None, message),
+            ("307 whose body breaks off", 307, at, BREAK_OFF, message + " (Location: /v1/batch)"))
         for name, status, headers, payload, want in cases:
             with self.subTest(name):
                 retry = (500, {"Retry-After": "0"}, None)
@@ -650,7 +653,7 @@ class VexoTest(unittest.TestCase):
 
     def test_does_not_retry_a_host_that_is_not_a_valid_url(self):
         vexo = self.client(max_retries=3)
-        vexo.host = "http://127.0.0.1:80x"
+        vexo.host = "http://exa mple.com"  # http.client refuses the space
         vexo.capture("u", "e")
         started = time.monotonic()
         vexo.flush()
@@ -795,6 +798,50 @@ class VexoTest(unittest.TestCase):
             vexo.shutdown()
         self.assertEqual(self.batches(), [["a"]])
         self.assertEqual(self.errors, [])
+
+    def test_reports_its_own_abort_at_the_deadline_as_the_deadline(self):
+        # A slow connect leaves the wait for the headers running past the abort, which ends the request: that isn't
+        # the API closing the connection.
+        silent = socket.socket()  # an API that accepts the connection and never answers
+        self.addCleanup(silent.close)
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(1)
+        connect = socket.create_connection
+
+        def slow_connect(*args, **kwargs):
+            time.sleep(0.9)
+            return connect(*args, **kwargs)
+
+        self.errors = []
+        vexo = Vexo("test-key", host="http://127.0.0.1:%d" % silent.getsockname()[1], flush_interval=60, timeout=5,
+                    shutdown_timeout=1, on_error=self.errors.append)
+        self.addCleanup(vexo.shutdown)
+        vexo.capture("u", "a")
+        with mock.patch("socket.create_connection", slow_connect):
+            vexo.shutdown()
+        self.assertEqual([str(error) for error in self.errors],
+                         ["vexo: batch not sent: the shutdown deadline cut the request off"])
+        self.assertEqual([m["event"] for m in self.errors[0].batch], ["a"])
+
+    def test_reports_each_batch_at_once_without_a_request_when_the_host_is_not_an_http_or_https_url(self):
+        # urllib would hand the batch to its ftp or file handler, or fail it as if the network were down (SPEC W3).
+        for host in ("api.vexo.co", "localhost:8080", "ftp://127.0.0.1:9", "file:///nonexistent", "https://",
+                     "http://127.0.0.1:99999", "http://127.0.0.1:80x", "http://user:secret@127.0.0.1:9"):
+            with self.subTest(host):
+                self.errors = []
+                vexo = Vexo("test-key", host=host, flush_interval=60, max_retries=1, on_error=self.errors.append)
+                self.addCleanup(vexo.shutdown)
+                with mock.patch.object(vexo, "_post", wraps=vexo._post) as post:
+                    for event in ("a", "b"):
+                        vexo.capture("u", event)
+                        vexo.flush()
+
+                # No request, no retry and no circuit: each batch is reported once, pointing at the host setting.
+                self.assertEqual(post.call_count, 0)
+                message = "vexo: batch not sent: host must be an http or https URL; check the host setting"
+                self.assertEqual([(str(e), getattr(e, "status", None), [m["event"] for m in e.batch])
+                                  for e in self.errors], [(message, None, ["a"]), (message, None, ["b"])])
+                self.assertFalse(vexo._circuit_open)
 
     def test_shutdown_aborts_the_workers_request_stuck_in_an_https_proxys_connect(self):
         silent = socket.socket()  # a proxy that accepts the connection and never answers CONNECT

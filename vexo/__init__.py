@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -317,6 +318,9 @@ class Vexo:
     # Only a batch that uses up its retries opens the circuit (SPEC C13), not one that the deadline cuts off: an exit
     # send on Python 3.12 and earlier leaves the client open.
     def _send(self, batch, deadline=None):
+        # urllib would hand the batch to its ftp or file handler, or fail it as if the network were down (SPEC W3).
+        if not _is_http_url(self.host):
+            raise VexoError("vexo: batch not sent: host must be an http or https URL; check the host setting")
         max_retries = 0 if self._circuit_open else self.max_retries
         attempt = 0
         # What the last attempt failed with, if it failed as a whole: reported when the deadline ends the wait (C17).
@@ -347,6 +351,9 @@ class Vexo:
                 # HTTPException: a reply that isn't valid HTTP (SPEC C7). _UnreadResponse: its lists of dropped and
                 # failed messages are lost. The API stores a resent capture once (SPEC A18); a resent identify merges
                 # the same traits again.
+                if not isinstance(error, _UnreadResponse) and self._aborted_this_request():
+                    # The deadline's abort ended it, which would read as the API closing the connection.
+                    raise VexoError("vexo: batch not sent: the shutdown deadline cut the request off") from error
                 if attempt >= max_retries or self._remaining(deadline) <= 0:
                     if attempt >= max_retries:
                         self._circuit_open = True
@@ -384,7 +391,7 @@ class Vexo:
                                       % (response.status, _reason(error))) from error
             # An abort at the deadline ends the read, and a body that ends when the connection closes then looks
             # complete (SPEC C25).
-            if self._aborted is not None and self._aborted is self._socket:
+            if self._aborted_this_request():
                 raise _UnreadResponse("vexo: batch sent, but its HTTP %d response couldn't be read: the shutdown "
                                       "deadline cut it off" % response.status)
         return _response_data(body)
@@ -411,6 +418,10 @@ class Vexo:
         """End the worker's backoff wait and abort its request in flight, including the read of its response."""
         self._interrupt.set()
         self._abort_request()
+
+    def _aborted_this_request(self):
+        """Whether _abort_request() shut down the socket of the request this thread is sending."""
+        return self._aborted is not None and self._aborted is self._socket
 
     def _abort_request(self):
         """Abort the request in flight, including the read of its response."""
@@ -473,6 +484,17 @@ class _TrackedHTTPHandler(_TrackConnections, urllib.request.HTTPHandler):
 
 class _TrackedHTTPSHandler(_TrackConnections, urllib.request.HTTPSHandler):
     pass
+
+
+def _is_http_url(url):
+    """Whether urllib can send to `url` (SPEC W3): an http or https URL with a host name, a port, if any, from 0 to
+    65535, and no user name or password, which urllib would take as part of the host name."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        parts.port  # noqa: B018 -- raises ValueError for a port that isn't a number from 0 to 65535
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.hostname) and "@" not in parts.netloc
 
 
 def _reason(error):
