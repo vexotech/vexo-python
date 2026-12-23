@@ -82,7 +82,7 @@ def handler(event, context):
 | `max_queue_size` | `10000` | Messages kept in memory; new messages are dropped once it's full. |
 | `timeout` | `10.0` | Seconds each network operation may take: connecting, sending, or one read of the response. A response that keeps arriving slowly can take longer in total; `shutdown()` aborts it by half a second after `shutdown_timeout`. |
 | `shutdown_timeout` | `10.0` | How long `shutdown()` keeps sending, in seconds. |
-| `on_error` | log to the `vexo` logger | Called with send failures and with messages the server dropped. If it raises, the exception is logged to the `vexo` logger with its traceback, and sending goes on. |
+| `on_error` | log to the `vexo` logger | Called with send failures and with messages the server dropped. If it raises, the exception is logged to the `vexo` logger with its traceback, and sending goes on. A `SystemExit` or `KeyboardInterrupt` isn't caught: raised on the client's thread, it ends that thread, so nothing more is sent; raised in a call of yours, such as `capture()` or `flush()`, it reaches you. |
 
 ### `vexo.capture(distinct_id, event, properties=None, timestamp=None, message_id=None)`
 

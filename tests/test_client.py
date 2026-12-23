@@ -700,6 +700,67 @@ class VexoTest(unittest.TestCase):
         self.assertEqual([(r.getMessage(), r.exc_info[0]) for r in logs.records],
                          [("vexo: on_error raised", RuntimeError)] * 2)
 
+    def raising_on_error(self, error):
+        raise RuntimeError("callback failed on: %s" % error)
+
+    def test_sends_failed_messages_again_and_capture_returns_when_on_error_raises(self):
+        # Reaching on_error directly, a report of dropped messages would end the send before the resend, and a message
+        # that capture() drops would make it raise (SPEC C21).
+        vexo = None
+
+        class Unreadable:
+            def __str__(self):
+                raise ValueError("unreadable")
+
+        class Overtaking:  # shutdown() overtakes the capture while it builds the message
+            def __str__(self):
+                vexo.shutdown()
+                return "u"
+
+        data = {"accepted": 0, "dropped": [{"index": 0, "reason": "too old"}], "failed": [{"index": 1, "reason": "retry"}]}
+        self.api = FakeApi([(200, {}, {"success": True, "code": 200, "data": data})])
+        self.addCleanup(self.api.close)
+        vexo = Vexo("test-key", host=self.api.host, flush_interval=60, max_queue_size=2, on_error=self.raising_on_error)
+        self.addCleanup(vexo.shutdown)
+        with self.assertLogs("vexo", "ERROR") as logs:
+            vexo.capture("u", "dropped")
+            vexo.capture("u", "failed")
+            vexo.capture("u", "full")
+            vexo.capture("", "no distinct_id")
+            vexo.capture(Unreadable(), "unreadable")
+            vexo.capture("u", "too large", {"text": "x" * (5 * 1024 * 1024)})
+            vexo.flush()
+            vexo.capture(Overtaking(), "overtaken")
+            vexo.capture("u", "after shutdown")
+        self.assertEqual(self.batches(), [["dropped", "failed"], ["failed"]])
+        self.assertEqual([str(r.exc_info[1]) for r in logs.records], ["callback failed on: " + error for error in [
+            "vexo: the queue is full; message dropped",
+            "vexo: capture needs a distinct_id and an event",
+            "vexo: message dropped, it can't be read or converted: unreadable",
+            "vexo: message dropped, it is larger than 5 MB",
+            "vexo: the server dropped 1 message(s): too old",
+            "vexo: the client is shut down; message dropped",
+            "vexo: the client is shut down; message dropped"]])
+
+    def test_shutdown_returns_at_its_deadline_when_on_error_raises(self):
+        # Reaching on_error directly, the report of what's dropped at the deadline would end the worker or make
+        # shutdown() raise.
+        self.api = FakeApi([(200, {}, STALL)])
+        self.addCleanup(self.api.close)
+        # flush_at=1: a is sent, and stalls, while b waits behind it.
+        vexo = Vexo("test-key", host=self.api.host, flush_at=1, flush_interval=60, timeout=5, shutdown_timeout=1,
+                    on_error=self.raising_on_error)
+        with self.assertLogs("vexo", "ERROR") as logs:
+            vexo.capture("u", "a")
+            self.wait_for_requests(1)
+            vexo.capture("u", "b")
+            vexo.shutdown()
+        self.assertEqual(self.batches(), [["a"]])
+        self.assertEqual([str(r.exc_info[1]) for r in logs.records], ["callback failed on: " + error for error in [
+            "vexo: batch sent, but its HTTP 200 response couldn't be read: "
+            "IncompleteRead(11 bytes read, 89 more expected)",
+            "vexo: shutdown deadline reached; 1 message(s) dropped"]])
+
     def test_sends_an_object_whose_attribute_lookup_raises_as_its_str(self):
         # Not a NumPy value: _json_value mustn't read attributes off an object of the caller's that it doesn't know.
         class Lazy:
