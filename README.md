@@ -75,7 +75,7 @@ def handler(event, context):
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `host` | `https://api.vexo.co` | API base URL: an `http` or `https` URL, or the constructor raises `ValueError`. |
+| `host` | `https://api.vexo.co` | API base URL. |
 | `flush_at` | `100` | Send a batch when this many messages are queued (1 to 500). |
 | `flush_interval` | `10.0` | Send whatever is queued every this many seconds. `0` turns the timer off, so messages go out only on `flush_at`, `flush()`, and `shutdown()`. |
 | `max_retries` | `3` | Retries for network errors, `429`, and `5xx` responses. |
