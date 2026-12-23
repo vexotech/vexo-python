@@ -31,7 +31,7 @@ vexo.capture("user@example.com", "purchase_completed", {"amount": 49.9, "currenc
 vexo.shutdown()
 ```
 
-`capture()` and `identify()` only queue the message, so they never block a request. The client calls `shutdown()` when the process exits normally (at interpreter exit), and sends its queue when a `multiprocessing` child process, such as a `Pool` worker, ends normally (see [Forked workers](#forked-workers)). If your process is killed without a normal exit (for example, `SIGKILL`), queued messages are lost. `shutdown()` gives up after `shutdown_timeout` seconds: it aborts the request in flight and any retry wait, and reports what wasn't sent to `on_error`. When the deadline ends a retry wait, the batch is reported with what its last attempt got, such as a `429` or `5xx` status.
+`capture()` and `identify()` only queue the message, so they never block a request. The client calls `shutdown()` when the process exits normally (at interpreter exit), and sends its queue when a `multiprocessing` child process, such as a `Pool` worker, ends normally (see [Forked workers](#forked-workers)). If your process is killed without a normal exit (for example, `SIGKILL`), queued messages are lost. `shutdown()` gives up after `shutdown_timeout` seconds: it aborts the request in flight and any retry wait, and reports what wasn't sent to `on_error`. When the deadline ends the wait after a network error, a `429`, or a `5xx`, the batch is reported with what that attempt got, such as its status.
 
 Copy your app's API key from the app's [settings](https://docs.vexo.co/settings/app-settings/app-general-information) in the Vexo dashboard. It's the same key your app SDK uses, so it isn't a secret; see [Security](https://docs.vexo.co/server-side/capture#security).
 
