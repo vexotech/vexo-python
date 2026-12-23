@@ -80,7 +80,7 @@ def handler(event, context):
 | `flush_interval` | `10.0` | Send whatever is queued every this many seconds. `0` turns the timer off, so messages go out only on `flush_at`, `flush()`, and `shutdown()`. |
 | `max_retries` | `3` | Retries for network errors, `429`, and `5xx` responses. |
 | `max_queue_size` | `10000` | Messages kept in memory; new messages are dropped once it's full. |
-| `timeout` | `10.0` | Seconds each network operation may take: connecting, sending, or one read of the response. A response that keeps arriving slowly can take longer in total; `shutdown()` aborts it by half a second after `shutdown_timeout`. |
+| `timeout` | `10.0` | Seconds each network operation may take: connecting to one of the host's addresses, sending, or one read of the response. A response that keeps arriving slowly can take longer in total; `shutdown()` aborts it by half a second after `shutdown_timeout`, and starts no connection attempt past that deadline. A DNS lookup isn't bounded by either: it takes as long as the system's resolver allows. |
 | `shutdown_timeout` | `10.0` | How long `shutdown()` keeps sending, in seconds. |
 | `on_error` | log to the `vexo` logger | Called with send failures and with messages the server dropped. If it raises, the exception is logged to the `vexo` logger with its traceback and the message of the report it was handling, and sending goes on. A `SystemExit` or `KeyboardInterrupt` isn't caught: raised on the client's thread, it ends that thread, so queued messages go out only when you call `flush()` or `shutdown()`, or at exit; raised in a call of yours, such as `capture()` or `flush()`, it reaches you. |
 

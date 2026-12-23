@@ -81,8 +81,9 @@ class Vexo:
         self._circuit_open = False
         self._deadline = None
         # Hands each connection's socket to the client, so that shutdown() can abort the request in flight.
-        self._opener = urllib.request.build_opener(_NoRedirects(), _TrackedHTTPHandler(self._track),
-                                                   _TrackedHTTPSHandler(self._track))
+        self._opener = urllib.request.build_opener(_NoRedirects(),
+                                                   _TrackedHTTPHandler(self._track, self._request_time_left),
+                                                   _TrackedHTTPSHandler(self._track, self._request_time_left))
         self._reset_state()
         # atexit shuts the client down at exit in the usual order: before the exit hooks registered earlier, such as
         # one that closes what on_error writes to. A forked child (gunicorn) that ends with sys.exit runs it too.
@@ -161,14 +162,17 @@ class Vexo:
         Called from on_error while that thread is sending, it returns at once, and the send in progress goes on, by
         this deadline.
         """
-        if self._deadline is None:
+        first = self._deadline is None
+        if first:
             self._deadline = time.monotonic() + self.shutdown_timeout
         self._closed = True
         self._wake.set()
         if self._draining_thread == threading.get_ident():
             # on_error called shutdown() while this thread sends the queue: it can't wait for itself, so that send
-            # goes on, by this deadline. Past it no request starts, so the abort can only reach one under way.
-            self._abort_after()
+            # goes on, by this deadline. Past it no request starts, so the abort can only reach one under way. The
+            # call that set the deadline started the one timer it needs.
+            if first:
+                self._abort_after()
             return
         if self._worker.is_alive():
             self._worker.join(self._remaining())
@@ -191,7 +195,9 @@ class Vexo:
         self._draining_thread = None
         # The socket of the last request, which a forked child must not abort: the parent may still be using it.
         self._socket = None
-        self._aborted = None  # the socket _abort_request() shut down
+        self._aborted = None  # the socket _abort_request() shut down, or _PENDING
+        self._abort_lock = threading.Lock()
+        self._request_deadline = None
         self._wake = threading.Event()
         self._interrupt = threading.Event()
         self._worker = threading.Thread(target=self._run, name="vexo-flush", daemon=True)
@@ -407,6 +413,7 @@ class Vexo:
         })
         timeout = max(0.001, min(self.timeout, self._remaining(deadline)))
         # This request has no socket until it connects: an abort mark left on an earlier one doesn't name it.
+        self._request_deadline = deadline
         self._track(None)
         with self._opener.open(request, timeout=timeout) as response:
             try:
@@ -444,8 +451,18 @@ class Vexo:
         except Exception:  # noqa: BLE001 -- the caller's callback can raise anything
             log.exception("vexo: on_error raised while reporting: %s", error)  # the report is lost otherwise
 
+    def _request_time_left(self):
+        """Seconds the request in flight has left before its deadline: no connection attempt starts past it."""
+        return self._remaining(self._request_deadline)
+
     def _track(self, sock):
-        self._socket = sock
+        with self._abort_lock:
+            if sock is None:
+                self._aborted = None
+            pending = sock is not None and self._aborted is _PENDING
+            self._socket = sock
+        if pending:
+            self._abort_request()
 
     def _abort(self):
         """End the worker's backoff wait and abort its request in flight, including the read of its response."""
@@ -458,13 +475,18 @@ class Vexo:
 
     def _abort_request(self):
         """Abort the request in flight, including the read of its response."""
-        sock = self._socket
-        if sock:
+        with self._abort_lock:
+            sock = self._socket
+            if sock is None or sock.fileno() == -1:
+                # It hasn't connected, or TLS has taken its socket over to shake hands: shut down the socket it
+                # gets next.
+                self._aborted = _PENDING
+                return
             self._aborted = sock
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
 
 class _TrackConnections:
@@ -474,24 +496,42 @@ class _TrackConnections:
     response goes on reading the body through it, so the socket is what an abort must shut down.
     """
 
-    def __init__(self, track):
+    def __init__(self, track, time_left):
         super().__init__()
         self._track = track
+        self._time_left = time_left
 
     def do_open(self, http_class, request, **kwargs):
-        track = self._track
+        track, time_left = self._track, self._time_left
+
+        def create_and_track(address, timeout, source_address=None, *args):
+            """socket.create_connection, except that it gives each of the host's addresses only the time left before
+            the deadline, not the whole timeout, and tries none past it: on a network that drops connection
+            attempts, a host with three addresses took three timeouts (SPEC C12, C17). The socket's timeout, so
+            capped, bounds each step after it too."""
+            error = socket.timeout("vexo: shutdown deadline reached before connecting")
+            for family, kind, proto, _, ip in socket.getaddrinfo(address[0], address[1], 0, socket.SOCK_STREAM):
+                left = time_left()
+                if left <= 0:
+                    break
+                sock = socket.socket(family, kind, proto)
+                try:
+                    sock.settimeout(min(timeout, left))
+                    if source_address:
+                        sock.bind(source_address)
+                    sock.connect(ip)
+                except OSError as failed:
+                    sock.close()
+                    error = failed
+                    continue
+                track(sock)
+                return sock
+            raise error
 
         class Tracked(http_class):
             def connect(self):
-                # The raw socket as soon as it exists (an HTTPS proxy's CONNECT runs inside connect()), then the
+                # The raw socket as soon as it connects (an HTTPS proxy's CONNECT runs inside connect()), then the
                 # socket TLS wraps it in.
-                create = self._create_connection
-
-                def create_and_track(*args, **kwargs):
-                    sock = create(*args, **kwargs)
-                    track(sock)
-                    return sock
-
                 self._create_connection = create_and_track
                 super().connect()
                 track(self.sock)
@@ -518,6 +558,8 @@ class _TrackedHTTPHandler(_TrackConnections, urllib.request.HTTPHandler):
 class _TrackedHTTPSHandler(_TrackConnections, urllib.request.HTTPSHandler):
     pass
 
+
+_PENDING = object()  # _abort_request() came before the request had a socket it could shut down
 
 _BAD_HOST = ("vexo: batch not sent: host must be an http or https URL without a user name or password; "
              "check the host setting")

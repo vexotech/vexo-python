@@ -510,6 +510,78 @@ class VexoTest(unittest.TestCase):
         # The send in progress sent what was queued, by shutdown()'s deadline.
         self.assertEqual(self.batches(), [["a"], ["b"]])
 
+    def test_shutdown_called_from_on_error_again_starts_no_second_abort_timer(self):
+        # An on_error that shuts the client down on each rejected batch, as on a wrong API key.
+        self.api = FakeApi([(400, {}, None)] * 3)
+        self.addCleanup(self.api.close)
+        vexo = Vexo("test-key", host=self.api.host, flush_at=100, flush_interval=60, shutdown_timeout=5,
+                    on_error=lambda error: vexo.shutdown())
+        for name in "abc":
+            vexo.capture("u", name)
+        vexo.flush_at = 1  # three requests, each sent by this thread's flush()
+        vexo.flush()
+        self.assertEqual(self.batches(), [["a"], ["b"], ["c"]])
+        timers = [t for t in threading.enumerate() if getattr(t, "function", None) == vexo._abort_request]
+        self.assertEqual(len(timers), 1)
+
+    def test_shutdown_gives_up_at_its_deadline_while_connecting_to_a_host_with_several_addresses(self):
+        # A network that drops connection attempts: each connect() waits out its timeout. No packet leaves.
+        attempts = []
+
+        class Unanswered(socket.socket):
+            def connect(self, address):
+                attempts.append(self.gettimeout())
+                time.sleep(self.gettimeout())
+                raise socket.timeout("timed out")
+
+        resolve = socket.getaddrinfo
+
+        def slow_resolve(*args, **kwargs):  # three addresses, after a DNS lookup that takes most of the time left
+            time.sleep(0.3)
+            return resolve(*args, **kwargs)[:1] * 3
+
+        self.errors = []
+        vexo = Vexo("test-key", host="http://127.0.0.1:9", timeout=5, shutdown_timeout=0.5, flush_interval=60,
+                    on_error=self.errors.append)
+        vexo.capture("u", "e")
+        with mock.patch("socket.getaddrinfo", slow_resolve), mock.patch("socket.socket", Unanswered):
+            started = time.monotonic()
+            vexo.shutdown()
+            took = time.monotonic() - started
+        self.assertLess(took, 1.0)  # not one timeout per address
+        self.assertEqual(len(attempts), 1)  # none starts past the deadline
+        self.assertLess(attempts[0], 0.3)  # and it waits only for what the lookup left
+        self.assertEqual([len(e.batch) for e in self.errors], [1])
+
+    def test_an_abort_while_tls_holds_the_socket_shuts_down_the_one_tls_hands_back(self):
+        # TLS takes the connected socket over while it shakes hands, which leaves the tracked one without a file
+        # descriptor: the abort shuts down the TLS socket when the request gets it.
+        vexo = self.client([])
+        raw, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        peer.settimeout(2)  # a socket left open fails the test instead of hanging it
+        vexo._track(raw)
+        wrapped = socket.socket(fileno=raw.detach())  # as ssl.SSLContext.wrap_socket does
+        self.addCleanup(wrapped.close)
+        vexo._abort_request()
+        vexo._track(wrapped)
+        self.assertEqual(peer.recv(1), b"")
+        self.assertTrue(vexo._aborted_this_request())
+
+    def test_an_abort_that_came_before_a_request_started_does_not_end_it(self):
+        # A request that ended before it connected leaves the abort pending; the next one isn't the one it was for.
+        vexo = self.client([])
+        sock, peer = socket.socketpair()
+        self.addCleanup(sock.close)
+        self.addCleanup(peer.close)
+        vexo._track(None)
+        vexo._abort_request()
+        vexo._track(None)  # the next request starts
+        vexo._track(sock)
+        sock.sendall(b"x")
+        self.assertEqual(peer.recv(1), b"x")
+        self.assertFalse(vexo._aborted_this_request())
+
     def test_a_5xx_cut_off_at_its_deadline_leaves_the_circuit_closed(self):
         # A deadline well above the time the status line takes on a loaded machine, and below STALL's 2 seconds.
         vexo = self.client([(503, {}, STALL), (500, {"Retry-After": "0"}, None)], shutdown_timeout=1)
@@ -1062,18 +1134,17 @@ class VexoTest(unittest.TestCase):
         self.addCleanup(silent.close)
         silent.bind(("127.0.0.1", 0))
         silent.listen(1)
-        connect = socket.create_connection
-
-        def slow_connect(*args, **kwargs):
-            time.sleep(0.9)
-            return connect(*args, **kwargs)
+        class SlowConnect(socket.socket):
+            def connect(self, address):
+                time.sleep(0.9)
+                super().connect(address)
 
         self.errors = []
         vexo = Vexo("test-key", host="http://127.0.0.1:%d" % silent.getsockname()[1], flush_interval=60, timeout=5,
                     shutdown_timeout=1, on_error=self.errors.append)
         self.addCleanup(vexo.shutdown)
         vexo.capture("u", "a")
-        with mock.patch("socket.create_connection", slow_connect):
+        with mock.patch("socket.socket", SlowConnect):
             vexo.shutdown()
         self.assertEqual([str(error) for error in self.errors],
                          ["vexo: shutdown deadline reached before the API answered"])
