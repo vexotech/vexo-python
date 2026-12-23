@@ -306,10 +306,11 @@ class Vexo:
             except urllib.error.HTTPError as error:
                 detail = _error_body(error)
                 retryable = error.code == 429 or error.code >= 500
+                rejected = VexoError("vexo: batch rejected with HTTP %d: %s" % (error.code, detail), status=error.code)
                 if not retryable or attempt >= max_retries or self._remaining(deadline) <= 0:
                     if retryable and attempt >= max_retries:
                         self._circuit_open = True
-                    raise VexoError("vexo: batch rejected with HTTP %d: %s" % (error.code, detail), status=error.code) from None
+                    raise rejected from None
                 wait = _retry_after(error)
                 self._sleep(_backoff(attempt) if wait is None else wait, deadline)
             except (urllib.error.URLError, OSError, _UnreadResponse):
