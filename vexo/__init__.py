@@ -77,7 +77,8 @@ class Vexo:
         self._circuit_open = False
         self._deadline = None
         # Hands each connection's socket to the client, so that shutdown() can abort the request in flight.
-        self._opener = urllib.request.build_opener(_TrackedHTTPHandler(self._track), _TrackedHTTPSHandler(self._track))
+        self._opener = urllib.request.build_opener(_NoRedirects(), _TrackedHTTPHandler(self._track),
+                                                   _TrackedHTTPSHandler(self._track))
         self._reset_state()
         # atexit shuts the client down at exit in the usual order: before the exit hooks registered earlier, such as
         # one that closes what on_error writes to. A forked child (gunicorn) that ends with sys.exit runs it too.
@@ -308,6 +309,10 @@ class Vexo:
                 result = self._post(batch, deadline)
             except urllib.error.HTTPError as error:
                 detail = _error_body(error)
+                if 300 <= error.code < 400:
+                    location = error.headers.get("Location")
+                    detail = "the SDK doesn't follow redirects; check the host setting" + (
+                        " (Location: %s)" % location if location else "")
                 retryable = error.code == 429 or error.code >= 500
                 rejected = VexoError("vexo: batch rejected with HTTP %d: %s" % (error.code, detail), status=error.code)
                 if not retryable or attempt >= max_retries or self._remaining(deadline) <= 0:
@@ -409,6 +414,14 @@ class _TrackConnections:
                 track(self.sock)
 
         return super().do_open(Tracked, request, **kwargs)
+
+
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """Reports a redirect instead of following it (SPEC C26): urllib would resend the POST as a GET without its body
+    after a 301, 302, or 303, and a 200 to that GET would count as delivered."""
+
+    def redirect_request(self, *args):
+        return None
 
 
 class _TrackedHTTPHandler(_TrackConnections, urllib.request.HTTPHandler):

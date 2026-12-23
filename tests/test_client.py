@@ -103,6 +103,7 @@ class FakeApi:
 
     def __init__(self, responses=None, delay=0):
         self.requests = []
+        self.gets = 0  # a client that follows a redirect resends the POST as a GET
         self.delay = delay
         self.responses = list(responses or [])
         api = self
@@ -137,6 +138,16 @@ class FakeApi:
                 self.send_header("Content-Length", str(len(data)))
                 for name, value in headers.items():
                     self.send_header(name, value)
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                # Answer as if the GET delivered the batch, as a server that a redirect points at might.
+                api.gets += 1
+                data = json.dumps({"success": True, "code": 200, "data": {"accepted": 1, "dropped": []}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -342,6 +353,24 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(sent_when_flush_returned, [1])
         # The send that on_error interrupted went on with the next batch.
         self.assertEqual([r["body"]["batch"][0]["event"] for r in self.api.requests], ["rejected", "next"])
+
+    def test_does_not_follow_a_redirect_and_reports_it_without_opening_the_circuit(self):
+        for status in (301, 308):
+            with self.subTest(status=status):
+                vexo = self.client([(status, {"Location": "/v1/batch"}, None), (500, {"Retry-After": "0"}, None)])
+                vexo.capture("u", "moved")
+                vexo.flush()
+                vexo.capture("u", "next")
+                vexo.flush()
+
+                # The redirect isn't followed or retried, and "next" still gets its retry after the 500.
+                self.assertEqual(self.batches(), [["moved"], ["next"], ["next"]])
+                self.assertEqual(self.api.gets, 0)
+                self.assertEqual(len(self.errors), 1)
+                self.assertEqual(self.errors[0].status, status)
+                self.assertEqual(str(self.errors[0]), "vexo: batch rejected with HTTP %d: the SDK doesn't follow "
+                                 "redirects; check the host setting (Location: /v1/batch)" % status)
+                self.assertEqual([m["event"] for m in self.errors[0].batch], ["moved"])
 
     def test_retries_a_reply_that_is_not_http(self):
         vexo = self.client([(200, {}, NOT_HTTP)])
