@@ -633,6 +633,32 @@ class VexoTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertEqual(len(self.api.requests), count)
 
+    def test_keeps_sending_when_on_error_raises(self):
+        # On the worker's thread, a raise ended the worker, so nothing more was sent; in capture(), it reached the
+        # caller (SPEC C21).
+        raised = []
+
+        def on_error(error):
+            raised.append(str(error))
+            raise RuntimeError("callback failed")
+
+        self.api = FakeApi([(400, {}, {"success": False, "message": "bad batch"})])
+        self.addCleanup(self.api.close)
+        vexo = Vexo("test-key", host=self.api.host, flush_at=1, flush_interval=60, on_error=on_error)
+        self.addCleanup(vexo.shutdown)
+        with self.assertLogs("vexo", "ERROR") as logs:
+            vexo.capture("u", "a")  # flush_at=1: the worker sends it and gets the 400
+            self.wait_for_requests(1)
+            vexo.capture("u", "nan", {"x": float("nan")})  # dropped and reported in capture() itself
+            vexo.capture("u", "b")
+            self.wait_for_requests(2)
+            vexo.flush()
+        self.assertEqual(self.batches(), [["a"], ["b"]])
+        self.assertEqual(len(raised), 2)
+        # Each raise is logged once, with its traceback.
+        self.assertEqual([(r.getMessage(), r.exc_info[0]) for r in logs.records],
+                         [("vexo: on_error raised", RuntimeError)] * 2)
+
     def test_sends_values_json_cannot_encode_as_strings(self):
         vexo = self.client()
         paris = timezone(timedelta(hours=1))

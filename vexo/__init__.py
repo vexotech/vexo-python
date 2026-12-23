@@ -415,8 +415,12 @@ class Vexo:
         self._interrupt.wait(min(seconds, self._remaining(deadline)))
 
     def _notify(self, error):
-        """Report `error` to on_error. Every report goes through here (SPEC C21)."""
-        self.on_error(error)
+        """Report `error` to on_error. Every report goes through here (SPEC C21): an on_error that raises is logged
+        with its traceback, so it can't end the worker or make capture() raise."""
+        try:
+            self.on_error(error)
+        except Exception:  # noqa: BLE001 -- the caller's callback can raise anything
+            log.exception("vexo: on_error raised")
 
     def _track(self, sock):
         self._socket = sock
