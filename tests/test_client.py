@@ -307,7 +307,8 @@ class VexoTest(unittest.TestCase):
         vexo = self.client()
         vexo.capture("u", "datetime64", {"at": np.datetime64("2026-11-07T12:00:00.123456"), "day": np.datetime64("2026-11-07"),
                                          "week": np.datetime64("2026-11-07", "W"), "month": np.datetime64("2026-11"),
-                                         "year": np.datetime64("2026"), "two_days": np.datetime64("2026-11-07", "2D")},
+                                         "year": np.datetime64("2026"), "two_days": np.datetime64("2026-11-07", "2D"),
+                                         "masked": np.ma.masked},
                      timestamp=np.datetime64("2026-11-07T12:00:00.123"))
         vexo.capture("u", "int64", timestamp=np.int64(1794052800123))
         vexo.capture("u", "decimal", timestamp=Decimal("1794052800123"))
@@ -317,7 +318,8 @@ class VexoTest(unittest.TestCase):
         batch = self.api.requests[0]["body"]["batch"]
         self.assertEqual([m["timestamp"] for m in batch], [1794052800123] * 3 + ["1794052800123 milliseconds"])
         self.assertEqual(batch[0]["properties"], {"at": "2026-11-07T12:00:00.123Z", "day": "2026-11-07", "week": "2026-11-05",
-                                                  "month": "2026-11-01", "year": "2026-01-01", "two_days": "2026-11-07"})
+                                                  "month": "2026-11-01", "year": "2026-01-01", "two_days": "2026-11-07",
+                                                  "masked": "--"})
         self.assertEqual(self.errors, [])
 
     @unittest.skipUnless(HAS_NUMPY, "needs numpy")
@@ -456,11 +458,50 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(self.errors, [])
 
     def test_an_app_module_named_multiprocess_does_not_stop_the_client(self):
-        with mock.patch.dict(sys.modules, {"multiprocess": type(sys)("multiprocess")}):
-            vexo = self.client()
-        vexo.capture("u", "e")
-        vexo.flush()
-        self.assertEqual(len(self.api.requests), 1)
+        # A module of its own (no .util), and a package of its own with a .util but no parent_process.
+        package = type(sys)("multiprocess")
+        package.__path__ = []
+        for modules in ({"multiprocess": type(sys)("multiprocess")},
+                        {"multiprocess": package, "multiprocess.util": type(sys)("multiprocess.util")}):
+            with self.subTest(sorted(modules)):
+                with mock.patch.dict(sys.modules, modules):
+                    vexo = self.client()
+                vexo.capture("u", "e")
+                vexo.flush()
+                self.assertEqual(len(self.api.requests), 1)
+
+    def test_a_last_retry_whose_body_the_deadline_cuts_leaves_the_circuit_closed(self):
+        # As when the deadline cuts the wait for the headers: the deadline, not the API, ended the batch (SPEC C13).
+        vexo = self.client([(503, {"Retry-After": "0"}, None), (200, {}, DRIP)], timeout=2, shutdown_timeout=1,
+                           max_retries=1)
+        vexo.capture("u", "a")
+        vexo._send_queue_by_deadline()
+        self.assertEqual(len(self.api.requests), 2)
+        self.assertTrue(str(self.errors[-1]).startswith("vexo: batch sent, but its HTTP 200 response couldn't be read"))
+        self.assertFalse(vexo._circuit_open)
+
+    def test_shutdown_called_from_on_error_returns_and_the_send_goes_on(self):
+        # On the sending thread, it can't wait for that thread or take the send lock it holds.
+        self.api = FakeApi([(400, {}, None)])
+        self.addCleanup(self.api.close)
+        took = []
+
+        def on_error(error):
+            vexo.capture("u", "b")
+            started = time.monotonic()
+            vexo.shutdown()
+            took.append(time.monotonic() - started)
+
+        vexo = Vexo("test-key", host=self.api.host, flush_at=1, flush_interval=60, shutdown_timeout=2,
+                    on_error=on_error)
+        self.addCleanup(vexo.shutdown)
+        vexo.capture("u", "a")
+        vexo._worker.join(5)
+        self.assertFalse(vexo._worker.is_alive())
+        self.assertEqual(len(took), 1)
+        self.assertLess(took[0], 0.5)
+        # The send in progress sent what was queued, by shutdown()'s deadline.
+        self.assertEqual(self.batches(), [["a"], ["b"]])
 
     def test_a_5xx_cut_off_at_its_deadline_leaves_the_circuit_closed(self):
         # A deadline well above the time the status line takes on a loaded machine, and below STALL's 2 seconds.
@@ -658,6 +699,21 @@ class VexoTest(unittest.TestCase):
         # Each raise is logged once, with its traceback.
         self.assertEqual([(r.getMessage(), r.exc_info[0]) for r in logs.records],
                          [("vexo: on_error raised", RuntimeError)] * 2)
+
+    def test_sends_an_object_whose_attribute_lookup_raises_as_its_str(self):
+        # Not a NumPy value: _json_value mustn't read attributes off an object of the caller's that it doesn't know.
+        class Lazy:
+            def __getattr__(self, name):
+                return {}[name]  # KeyError, not AttributeError
+
+            def __str__(self):
+                return "lazy"
+
+        vexo = self.client()
+        vexo.capture("u", "e", {"x": Lazy()})
+        vexo.flush()
+        self.assertEqual(self.api.requests[0]["body"]["batch"][0]["properties"], {"x": "lazy"})
+        self.assertEqual(self.errors, [])
 
     def test_sends_values_json_cannot_encode_as_strings(self):
         vexo = self.client()

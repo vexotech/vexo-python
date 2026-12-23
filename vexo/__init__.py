@@ -155,12 +155,19 @@ class Vexo:
         normally too, including a multiprocessing child process such as a Pool worker that ends without being
         terminated. Before Python 3.13, a child started with fork or forkserver runs its exit send while its other
         threads may still capture, so it sends only what's queued then and doesn't close the client.
+
+        Called from on_error while that thread is sending, it returns at once, and the send in progress goes on, by
+        this deadline.
         """
         if self._deadline is None:
             self._deadline = time.monotonic() + self.shutdown_timeout
         self._closed = True
         self._wake.set()
-        if self._worker.is_alive() and threading.current_thread() is not self._worker:
+        if self._draining_thread == threading.get_ident():
+            # on_error called shutdown() while this thread sends the queue: it can't wait for itself, so that send
+            # goes on, by this deadline.
+            return
+        if self._worker.is_alive():
             self._worker.join(self._remaining())
         if not self._send_lock.acquire(timeout=self._remaining()):
             # The worker is still sending at the deadline: end its backoff wait or abort its request, so it reports
@@ -356,7 +363,9 @@ class Vexo:
                     # The deadline's abort ended it, which would read as the API closing the connection.
                     raise VexoError("vexo: batch not sent: the shutdown deadline cut the request off") from error
                 if attempt >= max_retries or self._remaining(deadline) <= 0:
-                    if attempt >= max_retries:
+                    # Retries used up on the API's failures open it (SPEC C13). A last attempt that the deadline cut
+                    # off, whether waiting for the headers or reading the body, says nothing about the API.
+                    if attempt >= max_retries and self._remaining(deadline) > 0:
                         self._circuit_open = True
                     raise
                 last_error = error
@@ -613,7 +622,7 @@ def _json_value(value):
     """
     if isinstance(value, datetime):
         return _iso(value)
-    kind = getattr(getattr(value, "dtype", None), "kind", None)
+    kind = getattr(getattr(value, "dtype", None), "kind", None) if _is_numpy(value) else None
     if kind in ("b", "i", "u", "f") and getattr(value, "shape", None) == ():
         return float(str(value)) if kind == "f" else value.item()
     numpy_ms = _numpy_epoch_ms(value)
