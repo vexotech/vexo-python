@@ -285,18 +285,23 @@ class Vexo:
         """_drain() on this thread, and abort its request in flight just after the deadline: `timeout` bounds each
         network operation, so a response that keeps arriving would outlast it. A request whose operation times out at
         the deadline (each one's timeout is capped there) reports that timeout first."""
-        abort = threading.Timer(self._remaining(deadline) + ABORT_GRACE_SECONDS, self._abort_request)
-        abort.daemon = True
-        try:
-            abort.start()
-        except RuntimeError:  # Python 3.12.0 and 3.12.1 can't start a thread at exit: `timeout` still bounds each step
-            abort = None
+        abort = self._abort_after(deadline)
         try:
             self._drain(deadline, limit)
         finally:
             if abort:
                 abort.cancel()
                 abort.join()  # an abort already under way ends before the worker can start a request
+
+    def _abort_after(self, deadline=None):
+        """A started timer that aborts the request in flight just after `deadline`, or None if it can't start."""
+        abort = threading.Timer(self._remaining(deadline) + ABORT_GRACE_SECONDS, self._abort_request)
+        abort.daemon = True
+        try:
+            abort.start()
+        except RuntimeError:  # Python 3.12.0 and 3.12.1 can't start a thread at exit: `timeout` still bounds each step
+            return None
+        return abort
 
     # Up to flush_at messages, and up to `limit`, that fit in one request body.
     def _next_batch(self, limit=None):
