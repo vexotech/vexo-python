@@ -574,9 +574,9 @@ def _epoch_ms(value):
     return calendar.timegm(value.utctimetuple()) * 1000 + value.microsecond // 1000
 
 
-def _is_numpy(value, name):
-    """Whether value is a NumPy scalar of the type `name`, without importing NumPy."""
-    return type(value).__module__ == "numpy" and type(value).__name__ == name
+def _is_numpy(value, name=None):
+    """Whether value is a NumPy scalar or array (of the type `name`, if given), without importing NumPy."""
+    return type(value).__module__ == "numpy" and name in (None, type(value).__name__)
 
 
 def _numpy_epoch_ms(value):
