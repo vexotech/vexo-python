@@ -65,9 +65,11 @@ class Vexo:
         if not api_key:
             raise ValueError("vexo: an API key is required")
         self.api_key = api_key
-        # Whitespace and slashes at the end, in any mix, as a .env file can leave them, would land in the path; a host
-        # that's empty once they're removed, or None (an unset environment variable), selects the default (SPEC W3).
-        self.host = str(host or "").strip().rstrip("/ \t\n\r\v\f") or DEFAULT_HOST
+        # A host that's empty, only whitespace, or None (an unset environment variable) selects the default. Any other
+        # loses whitespace around it and slashes at its end, in any mix, as a .env file can leave them, which would land
+        # in the path; one of only slashes isn't a URL (SPEC W3).
+        host = str(host or "").strip()
+        self.host = host.rstrip("/ \t\n\r\v\f") if host else DEFAULT_HOST
         self.flush_at = max(1, min(flush_at, MAX_BATCH_SIZE))
         self.flush_interval = flush_interval
         self.max_retries = max_retries
@@ -180,7 +182,9 @@ class Vexo:
             # The worker is still sending at the deadline: end its backoff wait or abort its request, so it reports
             # that batch, then drop what is still queued.
             self._abort()
-            self._worker.join(ABORT_GRACE_SECONDS)
+            # The sender, the worker or an app thread's flush(), reports what its attempt got (SPEC C17, C25).
+            if self._send_lock.acquire(timeout=ABORT_GRACE_SECONDS):
+                self._send_lock.release()
             # An abort can't end a DNS lookup, or a connect or TLS handshake that began before the deadline: report
             # that batch now, as the process may exit next. Its request can't start after the abort.
             batch = self._take_in_flight()
@@ -385,8 +389,9 @@ class Vexo:
                 wait = _retry_after(error)
                 self._sleep(_backoff(attempt) if wait is None else wait, deadline)
             except http.client.InvalidURL as error:
-                # A host that urlsplit accepts and http.client refuses (a space in its name) isn't a network error (W3).
-                raise VexoError(_BAD_HOST) from error
+                # A host that urlsplit accepts and http.client refuses (a space in its name), or a proxy URL it refuses
+                # (from http_proxy, say), isn't a network error (W3).
+                raise VexoError("%s or the proxy environment variables (%s)" % (_BAD_HOST, _reason(error))) from error
             except (urllib.error.URLError, OSError, http.client.HTTPException, _UnreadResponse) as error:
                 # HTTPException: a reply that isn't valid HTTP (SPEC C7). _UnreadResponse: its lists of dropped and
                 # failed messages are lost. The API stores a resent capture once (SPEC A18); a resent identify merges
@@ -404,21 +409,28 @@ class Vexo:
                 self._sleep(_backoff(attempt), deadline)
             else:
                 self._circuit_open = False
-                # The API answered: the batch is no longer in flight, so shutdown() can't report it as not sent while
-                # on_error runs for what the API dropped.
-                if self._take_in_flight() is not batch:
-                    return  # shutdown() gave up on this request and reported the batch
-                self._report(batch, result.get("dropped"), "the server dropped")
-                failed = [batch[f["index"]] for f in result.get("failed") or [] if f["index"] < len(batch)]
-                if not failed:
-                    return
-                if attempt >= max_retries or self._remaining(deadline) <= 0:
-                    self._report(batch, result.get("failed"), "the server could not store")
-                    return
-                # In place, so that a batch that fails later is reported with only the messages the API didn't confirm.
-                batch[:] = failed
+                # Read before the batch leaves flight: nothing after that may raise, or it would be neither resent nor
+                # reported.
+                dropped = _results(result.get("dropped"), batch)
+                could_not_store = _results(result.get("failed"), batch)
+                failed = [entry for entry, _ in could_not_store if entry is not None]
+                resend = failed and attempt < max_retries and self._remaining(deadline) > 0
                 with self._abort_lock:
-                    self._in_flight = batch  # in flight again, until the resend is answered
+                    if self._in_flight is not batch:
+                        return  # shutdown() gave up on this request and reported the batch
+                    if resend:
+                        # In place, so that a batch that fails later is reported with only the messages the API didn't
+                        # confirm. In flight still, while on_error runs for what the API dropped, until the resend is
+                        # answered.
+                        batch[:] = failed
+                    else:
+                        # The API answered: shutdown() can't report the batch as not sent while on_error runs.
+                        self._in_flight = None
+                self._report(dropped, "the server dropped")
+                if not resend:
+                    if failed:
+                        self._report(could_not_store, "the server could not store")
+                    return
                 last_error = None
                 self._sleep(_backoff(attempt), deadline)
             attempt += 1
@@ -445,13 +457,17 @@ class Vexo:
             if self._aborted_this_request():
                 raise _UnreadResponse("vexo: batch sent, but its HTTP %d response couldn't be read: the shutdown "
                                       "deadline cut it off" % response.status)
-        return _response_data(body)
+        result = _response_data(body)
+        if result is None:
+            raise VexoError("vexo: batch sent, but the HTTP %d response isn't the Vexo API's; check the host setting"
+                            % response.status, status=response.status)
+        return result
 
-    def _report(self, batch, results, what):
+    def _report(self, results, what):
+        """Report the (entry, reason) pairs from _results()."""
         if results:
-            error = VexoError("vexo: %s %d message(s): %s" % (what, len(results), results[0]["reason"]))
-            error.dropped = [{"message": batch[r["index"]][0] if r["index"] < len(batch) else None, "reason": r["reason"]}
-                             for r in results]
+            error = VexoError("vexo: %s %d message(s): %s" % (what, len(results), results[0][1]))
+            error.dropped = [{"message": entry[0] if entry else None, "reason": reason} for entry, reason in results]
             self._notify(error)
 
     # Seconds left until `deadline`, by default shutdown()'s.
@@ -731,12 +747,32 @@ def _error_body(error):
 
 
 def _response_data(body):
-    """The envelope's data. A 2xx whose body isn't the envelope still means the API accepted the batch (SPEC W6)."""
-    try:
-        data = json.loads(body.decode("utf-8")).get("data")
-    except (ValueError, AttributeError):
+    """The envelope's data, or None for a body that isn't the API's. The API's every answer is a JSON object with a
+    success key. Any other body (a proxy's or a web server's page, say) came from something else, which may have passed
+    the batch on: it's reported, not retried, and the circuit is left as it is (SPEC C27). An empty body (a 204, say)
+    counts as delivered, and a data that isn't an object as nothing dropped or failed (SPEC W6)."""
+    if not body:
         return {}
+    try:
+        envelope = json.loads(body.decode("utf-8"))
+    except ValueError:  # not UTF-8, or not JSON
+        return None
+    if not isinstance(envelope, dict) or "success" not in envelope:
+        return None
+    data = envelope.get("data")
     return data if isinstance(data, dict) else {}
+
+
+def _results(results, batch):
+    """The API's dropped or failed list as (entry, reason) pairs; the entry is None for an index that isn't one of the
+    batch's. An entry that isn't an object, or that lacks either key, is read as far as it goes."""
+    pairs = []
+    for result in results if isinstance(results, list) else []:
+        result = result if isinstance(result, dict) else {}
+        index = result.get("index")
+        in_batch = type(index) is int and 0 <= index < len(batch)
+        pairs.append((batch[index] if in_batch else None, result.get("reason")))
+    return pairs
 
 
 def _backoff(attempt):

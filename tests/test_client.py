@@ -246,12 +246,115 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(own, "order-1234-paid")
         self.assertEqual(len(generated), 36)
 
-    def test_counts_a_2xx_it_cannot_parse_as_accepted(self):
-        vexo = self.client([(200, {}, b"<html>ok</html>")])
+    def test_reports_a_2xx_whose_body_is_not_the_apis_once_without_changing_the_circuit(self):
+        # A proxy's or a web server's page may have passed the batch on: it's reported, not retried, and the circuit is
+        # left as it is (SPEC C27). The API's every answer is a JSON object with a success key.
+        message = "vexo: batch sent, but the HTTP 200 response isn't the Vexo API's; check the host setting"
+        for body in (b"<html>ok</html>", b"[]", b"null", b'{"data":{}}', b"\xff"):
+            with self.subTest(body):
+                retry = (500, {"Retry-After": "0"}, None)
+                page = (200, {}, body)
+                vexo = self.client([page, retry, retry, page, retry, (204, {}, b"")], max_retries=1)
+                for event in ("page", "next", "again", "last", "empty"):
+                    vexo.capture("u", event)
+                    vexo.flush()
+
+                # The page isn't retried. It doesn't open the circuit: "next" still gets its retry, and uses it up. Nor
+                # does it close the circuit "next" opened: "last" gets a single attempt. A 204 counts as delivered.
+                self.assertEqual(self.batches(), [["page"], ["next"], ["next"], ["again"], ["last"], ["empty"]])
+                self.assertEqual([getattr(error, "status", None) for error in self.errors], [200, 500, 200, 500])
+                for error, event in ((self.errors[0], "page"), (self.errors[2], "again")):
+                    self.assertEqual(str(error), message)
+                    self.assertEqual([m["event"] for m in error.batch], [event])
+
+    def test_counts_an_envelope_whose_data_is_not_an_object_as_delivered(self):
+        # SPEC W6: nothing dropped or failed.
+        vexo = self.client([(200, {}, b'{"success":true,"data":"OK"}')])
         vexo.capture("u", "a")
         vexo.flush()
         self.assertEqual(len(self.api.requests), 1)
         self.assertEqual(self.errors, [])
+
+    def test_reads_dropped_and_failed_entries_it_cannot_use_without_losing_the_batch(self):
+        # An entry without a reason, or without an index in the batch, made the report raise after the batch had left
+        # flight: it was neither resent nor reported. A negative index named a message from the end of the batch.
+        data = {"accepted": 0, "dropped": [{"index": 0}, "junk", {"index": "1", "reason": "r"}],
+                "failed": [{"index": 1, "reason": "retry"}, {"reason": "no index"},
+                           {"index": -2, "reason": "negative"}]}
+        vexo = self.client([(200, {}, {"success": True, "code": 200, "data": data})], flush_at=2)
+        vexo.capture("u", "a")
+        vexo.capture("u", "b")
+        vexo.flush()
+
+        self.assertEqual(self.batches(), [["a", "b"], ["b"]])
+        reports = [[(d["message"] and d["message"]["event"], d["reason"]) for d in e.dropped] for e in self.errors]
+        self.assertEqual(reports, [[("a", None), (None, None), (None, "r")]])
+
+    def test_keeps_failed_messages_in_flight_while_on_error_handles_what_the_api_dropped(self):
+        # A slow on_error (a call to an error tracker, say) runs past the shutdown deadline: shutdown() reports the
+        # failed message it was to resend, as the process may exit next.
+        data = {"accepted": 0, "dropped": [{"index": 0, "reason": "too big"}],
+                "failed": [{"index": 1, "reason": "retry"}]}
+        reporting = threading.Event()
+        errors = []
+
+        def on_error(error):
+            errors.append(error)
+            reporting.set()
+            time.sleep(1.5)
+
+        api = FakeApi([(200, {}, {"success": True, "code": 200, "data": data})])
+        self.addCleanup(api.close)
+        vexo = Vexo("test-key", host=api.host, flush_at=2, flush_interval=60, shutdown_timeout=0.3, on_error=on_error)
+        vexo.capture("u", "dropped")
+        vexo.capture("u", "failed")
+        self.assertTrue(reporting.wait(5))
+        vexo.shutdown()
+
+        self.assertEqual([(str(e), [m["event"] for m in getattr(e, "batch", None) or []]) for e in errors],
+                         [("vexo: the server dropped 1 message(s): too big", []),
+                          ("vexo: shutdown deadline reached before the batch was sent", ["failed"])])
+        vexo._worker.join(3)
+
+    def test_reports_what_an_app_threads_send_got_when_the_shutdown_deadline_ends_it(self):
+        # shutdown() waits for the sender, the worker or an app thread's flush(), to report its own attempt (SPEC C17,
+        # C25), not only for the worker.
+        cases = (("503 in its backoff wait", (503, {"Retry-After": "30"}, {"success": False}), 503,
+                  "vexo: batch rejected with HTTP 503: "),
+                 ("200 whose body stalls", (200, {}, STALL), None,
+                  "vexo: batch sent, but its HTTP 200 response couldn't be read: "))
+        for name, response, status, prefix in cases:
+            with self.subTest(name):
+                vexo = self.client([response], timeout=30, shutdown_timeout=0.5)
+                vexo.capture("u", "a")
+                sender = threading.Thread(target=vexo.flush)
+                sender.start()
+                while not self.api.requests:
+                    time.sleep(0.01)
+                time.sleep(0.1)
+                vexo.shutdown()
+                sender.join(5)
+
+                self.assertEqual(len(self.errors), 1, self.errors)
+                self.assertEqual(getattr(self.errors[0], "status", None), status)
+                self.assertTrue(str(self.errors[0]).startswith(prefix), str(self.errors[0]))
+                self.assertEqual([m["event"] for m in self.errors[0].batch], ["a"])
+
+    def test_names_the_proxy_settings_when_http_client_refuses_a_proxy_url(self):
+        # The host is fine; an http_proxy with a port that isn't a number is what http.client refuses.
+        self.errors = []
+        # Set until the request is made: urllib decides then whether to bypass the proxy.
+        with mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:abc"}):
+            os.environ.pop("no_proxy", None)
+            os.environ.pop("NO_PROXY", None)
+            vexo = Vexo("test-key", host="http://127.0.0.1:9", flush_interval=60, max_retries=1,
+                        on_error=self.errors.append)
+            self.addCleanup(vexo.shutdown)
+            vexo.capture("u", "a")
+            vexo.flush()
+        self.assertEqual([str(e) for e in self.errors], [
+            "vexo: batch not sent: host must be an http or https URL without a user name or password; check the host "
+            "setting or the proxy environment variables (nonnumeric port: 'abc')"])
 
     def test_strips_whitespace_and_trailing_slashes_around_the_host_in_any_mix(self):
         # As a .env file can leave it. A space left at the end would otherwise land in the path.
@@ -1055,7 +1158,8 @@ class VexoTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 0.5)
         self.assertEqual([str(e) for e in self.errors],
                          ["vexo: batch not sent: host must be an http or https URL without a user name or password; "
-                          "check the host setting"])
+                          "check the host setting or the proxy environment variables (URL can't contain control "
+                          "characters. 'exa mple.com' (found at least ' '))"])
 
     def test_sends_again_only_the_messages_the_server_reports_as_failed(self):
         failed = {"success": True, "code": 200, "data": {"accepted": 1, "dropped": [], "failed": [{"index": 1, "reason": "retry"}]}}
@@ -1256,12 +1360,13 @@ class VexoTest(unittest.TestCase):
     def test_reports_each_batch_at_once_without_a_request_when_the_host_is_not_an_http_or_https_url(self):
         # urllib would hand the batch to its ftp or file handler, or fail it as if the network were down (SPEC W3).
         for host in ("api.vexo.co", "localhost:8080", "ftp://127.0.0.1:9", "file:///nonexistent", "https://",
-                     "http://127.0.0.1:99999", "http://127.0.0.1:80x", "http://user:secret@127.0.0.1:9"):
+                     "http://127.0.0.1:99999", "http://127.0.0.1:80x", "http://user:secret@127.0.0.1:9", "/", " / "):
             with self.subTest(host):
                 self.errors = []
                 vexo = Vexo("test-key", host=host, flush_interval=60, max_retries=1, on_error=self.errors.append)
                 self.addCleanup(vexo.shutdown)
-                with mock.patch.object(vexo, "_post", wraps=vexo._post) as post:
+                # Not wrapped: nothing leaves the process, even where a host is taken for the default one.
+                with mock.patch.object(vexo, "_post", side_effect=OSError("no request in this test")) as post:
                     for event in ("a", "b"):
                         vexo.capture("u", event)
                         vexo.flush()
@@ -1280,20 +1385,23 @@ class VexoTest(unittest.TestCase):
         silent.bind(("127.0.0.1", 0))
         silent.listen(1)
         self.errors = []
+        # Set until the request is made: urllib decides then whether to bypass the proxy.
         with mock.patch.dict(os.environ, {"https_proxy": "http://127.0.0.1:%d" % silent.getsockname()[1]}):
             os.environ.pop("no_proxy", None)
             os.environ.pop("NO_PROXY", None)
             vexo = Vexo("test-key", host="https://api.example.test", flush_at=1, timeout=30, shutdown_timeout=0.5,
                         on_error=self.errors.append)
-        self.addCleanup(vexo.shutdown)
-        vexo.capture("u", "a")
-        time.sleep(0.3)  # the worker waits for the proxy's answer
+            self.addCleanup(vexo.shutdown)
+            vexo.capture("u", "a")
+            time.sleep(0.3)  # the worker waits for the proxy's answer
 
         started = time.monotonic()
         vexo.shutdown()
 
         self.assertLess(time.monotonic() - started, 1.5)
         self.assertEqual([m["event"] for e in self.errors for m in getattr(e, "batch", [])], ["a"])
+        # The abort ended the CONNECT: the report isn't shutdown()'s own for a request it couldn't end.
+        self.assertEqual(str(self.errors[0]), "vexo: shutdown deadline reached before the API answered")
 
     def test_a_send_by_its_deadline_returns_as_soon_as_it_has_sent(self):
         for name in ("shutdown", "exit send"):
