@@ -31,7 +31,8 @@ MAX_BATCH_SIZE = 500
 MAX_BODY_BYTES = 5 * 1024 * 1024
 BATCH_ENVELOPE_BYTES = len('{"batch":[]}')
 MAX_BACKOFF_SECONDS = 30.0
-# After aborting the worker's request at the shutdown deadline, how long shutdown() waits for it to report the batch.
+# Slack past the shutdown deadline: how long shutdown() waits for the worker to report the batch whose request it
+# aborted, and how long a send on shutdown()'s own thread may run before its request is aborted.
 ABORT_GRACE_SECONDS = 0.5
 SHUT_DOWN = "vexo: the client is shut down; message dropped"
 # The packages whose child processes end with os._exit, so the exit send runs as one of their finalizers.
@@ -272,9 +273,10 @@ class Vexo:
             self._draining_thread = None
 
     def _drain_by_deadline(self, deadline=None, limit=None):
-        """_drain() on this thread, and abort its request in flight at the deadline: `timeout` bounds each network
-        operation, so a response that keeps arriving would outlast it."""
-        abort = threading.Timer(self._remaining(deadline), self._abort_request)
+        """_drain() on this thread, and abort its request in flight just after the deadline: `timeout` bounds each
+        network operation, so a response that keeps arriving would outlast it. A request whose operation times out at
+        the deadline (each one's timeout is capped there) reports that timeout first."""
+        abort = threading.Timer(self._remaining(deadline) + ABORT_GRACE_SECONDS, self._abort_request)
         abort.daemon = True
         abort.start()
         try:
