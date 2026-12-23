@@ -1,3 +1,4 @@
+import errno
 import http.client
 import importlib.util
 import json
@@ -540,18 +541,120 @@ class VexoTest(unittest.TestCase):
             time.sleep(0.3)
             return resolve(*args, **kwargs)[:1] * 3
 
+        for name in ("shutdown", "exit send"):  # shutdown()'s deadline, and the one the exit send passes along
+            with self.subTest(name):
+                del attempts[:]
+                self.errors = []
+                vexo = Vexo("test-key", host="http://127.0.0.1:9", timeout=5, shutdown_timeout=0.5, flush_interval=60,
+                            on_error=self.errors.append)
+                self.addCleanup(vexo.shutdown)
+                vexo.capture("u", "e")
+                with mock.patch("socket.getaddrinfo", slow_resolve), mock.patch("socket.socket", Unanswered):
+                    started = time.monotonic()
+                    vexo.shutdown() if name == "shutdown" else vexo._send_queue_by_deadline()
+                    took = time.monotonic() - started
+                self.assertLess(took, 1.0)  # not one timeout per address
+                self.assertEqual(len(attempts), 1)  # none starts past the deadline
+                self.assertLess(attempts[0], 0.3)  # and it waits only for what the lookup left
+                self.assertEqual([len(e.batch) for e in self.errors], [1])
+
+    def test_tries_the_next_address_when_the_system_cannot_make_a_socket_for_one(self):
+        # A kernel without IPv6 refuses an AF_INET6 socket; the host's IPv4 address still works, as with
+        # socket.create_connection.
+        vexo = self.client([])
+        resolve, real_socket = socket.getaddrinfo, socket.socket
+
+        def ipv6_first(host, port, *args, **kwargs):
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", port, 0, 0))] + resolve(host, port, *args,
+                                                                                               **kwargs)
+
+        class NoIPv6(real_socket):
+            def __init__(self, family=-1, *args, **kwargs):
+                if family == socket.AF_INET6:
+                    raise OSError(errno.EAFNOSUPPORT, "Address family not supported by protocol")
+                super().__init__(family, *args, **kwargs)
+
+        vexo.capture("u", "a")
+        with mock.patch("socket.getaddrinfo", ipv6_first), mock.patch("socket.socket", NoIPv6):
+            vexo.flush()
+        self.assertEqual(self.batches(), [["a"]])
+        self.assertEqual(self.errors, [])
+
+    def test_shutdown_reports_the_workers_batch_when_it_cannot_abort_its_request(self):
+        # A connect the worker started before shutdown() waits out its whole timeout, and an abort can't end it:
+        # shutdown() reports that batch before it returns, as the process may exit next, and only once.
+        class Unanswered(socket.socket):
+            def connect(self, address):
+                time.sleep(self.gettimeout())
+                raise socket.timeout("timed out")
+
         self.errors = []
-        vexo = Vexo("test-key", host="http://127.0.0.1:9", timeout=5, shutdown_timeout=0.5, flush_interval=60,
-                    on_error=self.errors.append)
-        vexo.capture("u", "e")
-        with mock.patch("socket.getaddrinfo", slow_resolve), mock.patch("socket.socket", Unanswered):
+        vexo = Vexo("test-key", host="http://127.0.0.1:9", timeout=3, shutdown_timeout=0.5, flush_at=1,
+                    flush_interval=60, on_error=self.errors.append)
+        with mock.patch("socket.socket", Unanswered):
+            vexo.capture("u", "a")  # the worker sends it
+            time.sleep(0.2)
+            vexo.capture("u", "b")
             started = time.monotonic()
             vexo.shutdown()
-            took = time.monotonic() - started
-        self.assertLess(took, 1.0)  # not one timeout per address
-        self.assertEqual(len(attempts), 1)  # none starts past the deadline
-        self.assertLess(attempts[0], 0.3)  # and it waits only for what the lookup left
-        self.assertEqual([len(e.batch) for e in self.errors], [1])
+            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertCountEqual([m["event"] for e in self.errors for m in e.batch], ["a", "b"])
+            self.assertIn("vexo: shutdown deadline reached before the batch was sent", [str(e) for e in self.errors])
+            vexo._worker.join(5)  # its connect ends at its timeout
+        self.assertFalse(vexo._worker.is_alive())
+        self.assertEqual(len(self.errors), 2)
+
+    def test_shutdown_does_not_report_a_batch_the_api_answered_while_on_error_still_runs(self):
+        # The worker is in on_error for a message the API dropped when shutdown() gives up on it: the batch was
+        # delivered, so the drop is its only report.
+        dropped = {"success": True, "code": 200, "data": {"accepted": 1, "dropped": [{"index": 0, "reason": "too big"}]}}
+        self.api = FakeApi([(200, {}, dropped)])
+        self.addCleanup(self.api.close)
+        reports, in_on_error, release = [], threading.Event(), threading.Event()
+
+        def on_error(error):
+            reports.append(str(error))
+            in_on_error.set()
+            release.wait(5)
+
+        vexo = Vexo("test-key", host=self.api.host, flush_at=1, flush_interval=60, shutdown_timeout=0.3,
+                    on_error=on_error)
+        vexo.capture("u", "a")
+        self.assertTrue(in_on_error.wait(5))
+        vexo.shutdown()  # the worker holds the send lock past the deadline
+        release.set()
+        vexo._worker.join(5)
+        self.assertEqual(reports, ["vexo: the server dropped 1 message(s): too big"])
+
+    def test_shutdown_reports_a_resend_of_failed_messages_it_cannot_abort(self):
+        # The API lists the message as failed; the resend's connect then waits out its whole timeout.
+        failed = {"success": True, "code": 200, "data": {"accepted": 0, "dropped": [], "failed": [{"index": 0, "reason": "retry"}]}}
+        self.api = FakeApi([(200, {}, failed)])
+        self.addCleanup(self.api.close)
+        connects = []
+
+        class ResendUnanswered(socket.socket):
+            def connect(self, address):
+                connects.append(address)
+                if len(connects) > 1:
+                    time.sleep(self.gettimeout())
+                    raise socket.timeout("timed out")
+                super().connect(address)
+
+        self.errors = []
+        vexo = Vexo("test-key", host=self.api.host, timeout=3, shutdown_timeout=0.3, flush_at=1, flush_interval=60,
+                    on_error=self.errors.append)
+        with mock.patch("socket.socket", ResendUnanswered):
+            vexo.capture("u", "a")
+            for _ in range(50):  # the resend starts after a backoff of 0.5 to 1 second
+                if len(connects) > 1:
+                    break
+                time.sleep(0.1)
+            vexo.shutdown()
+            self.assertEqual([(str(e), [m["event"] for m in e.batch]) for e in self.errors],
+                             [("vexo: shutdown deadline reached before the batch was sent", ["a"])])
+            vexo._worker.join(5)
+        self.assertEqual(len(self.errors), 1)
 
     def test_an_abort_while_tls_holds_the_socket_shuts_down_the_one_tls_hands_back(self):
         # TLS takes the connected socket over while it shakes hands, which leaves the tracked one without a file

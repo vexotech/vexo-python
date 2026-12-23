@@ -181,6 +181,13 @@ class Vexo:
             # that batch, then drop what is still queued.
             self._abort()
             self._worker.join(ABORT_GRACE_SECONDS)
+            # An abort can't end a DNS lookup, or a connect or TLS handshake that began before the deadline: report
+            # that batch now, as the process may exit next. Its request can't start after the abort.
+            batch = self._take_in_flight()
+            if batch is not None:
+                error = VexoError("vexo: shutdown deadline reached before the batch was sent")
+                error.batch = [message for message, _, _ in batch]
+                self._notify(error)
             self._drop_queue()
             return
         try:
@@ -198,6 +205,7 @@ class Vexo:
         self._aborted = None  # the socket _abort_request() shut down, or _PENDING
         self._abort_lock = threading.Lock()
         self._request_deadline = None
+        self._in_flight = None  # the batch being sent, reported by whichever of _drain() and shutdown() takes it
         self._wake = threading.Event()
         self._interrupt = threading.Event()
         self._worker = threading.Thread(target=self._run, name="vexo-flush", daemon=True)
@@ -282,11 +290,16 @@ class Vexo:
                     return
                 if limit is not None:
                     limit -= len(batch)
+                with self._abort_lock:
+                    self._in_flight = batch
                 try:
                     self._send(batch, deadline)
                 except Exception as error:  # noqa: BLE001 -- every send failure is reported, never raised
-                    error.batch = [message for message, _, _ in batch]
-                    self._notify(error)
+                    if self._take_in_flight() is batch:  # shutdown() hasn't reported it
+                        error.batch = [message for message, _, _ in batch]
+                        self._notify(error)
+                else:
+                    self._take_in_flight()
         finally:
             self._draining_thread = None
 
@@ -391,6 +404,10 @@ class Vexo:
                 self._sleep(_backoff(attempt), deadline)
             else:
                 self._circuit_open = False
+                # The API answered: the batch is no longer in flight, so shutdown() can't report it as not sent while
+                # on_error runs for what the API dropped.
+                if self._take_in_flight() is not batch:
+                    return  # shutdown() gave up on this request and reported the batch
                 self._report(batch, result.get("dropped"), "the server dropped")
                 failed = [batch[f["index"]] for f in result.get("failed") or [] if f["index"] < len(batch)]
                 if not failed:
@@ -400,6 +417,8 @@ class Vexo:
                     return
                 # In place, so that a batch that fails later is reported with only the messages the API didn't confirm.
                 batch[:] = failed
+                with self._abort_lock:
+                    self._in_flight = batch  # in flight again, until the resend is answered
                 last_error = None
                 self._sleep(_backoff(attempt), deadline)
             attempt += 1
@@ -450,6 +469,12 @@ class Vexo:
             self.on_error(error)
         except Exception:  # noqa: BLE001 -- the caller's callback can raise anything
             log.exception("vexo: on_error raised while reporting: %s", error)  # the report is lost otherwise
+
+    def _take_in_flight(self):
+        """The batch being sent, once: the caller reports it."""
+        with self._abort_lock:
+            batch, self._in_flight = self._in_flight, None
+        return batch
 
     def _request_time_left(self):
         """Seconds the request in flight has left before its deadline: no connection attempt starts past it."""
@@ -504,7 +529,7 @@ class _TrackConnections:
     def do_open(self, http_class, request, **kwargs):
         track, time_left = self._track, self._time_left
 
-        def create_and_track(address, timeout, source_address=None, *args):
+        def create_and_track(address, timeout, _source_address=None):  # urllib sets no source address
             """socket.create_connection, except that it gives each of the host's addresses only the time left before
             the deadline, not the whole timeout, and tries none past it: on a network that drops connection
             attempts, a host with three addresses took three timeouts (SPEC C12, C17). The socket's timeout, so
@@ -514,14 +539,14 @@ class _TrackConnections:
                 left = time_left()
                 if left <= 0:
                     break
-                sock = socket.socket(family, kind, proto)
-                try:
+                sock = None
+                try:  # a socket the system can't make (IPv6 on a kernel without it) moves on to the next address
+                    sock = socket.socket(family, kind, proto)
                     sock.settimeout(min(timeout, left))
-                    if source_address:
-                        sock.bind(source_address)
                     sock.connect(ip)
                 except OSError as failed:
-                    sock.close()
+                    if sock is not None:
+                        sock.close()
                     error = failed
                     continue
                 track(sock)
