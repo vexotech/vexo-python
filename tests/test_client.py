@@ -696,12 +696,22 @@ class VexoTest(unittest.TestCase):
             vexo.flush()
         self.assertEqual(self.batches(), [["a"], ["b"]])
         self.assertEqual(len(raised), 2)
-        # Each raise is logged once, with its traceback.
-        self.assertEqual([(r.getMessage(), r.exc_info[0]) for r in logs.records],
-                         [("vexo: on_error raised", RuntimeError)] * 2)
+        # Each raise is logged once, with its traceback and the report it was handling: the worker's and capture()'s,
+        # in either order. Python 3.13 and later add ": nan" to json's reason.
+        self.assertEqual([r.exc_info[0] for r in logs.records], [RuntimeError] * 2)
+        logged = sorted(r.getMessage() for r in logs.records)
+        self.assertEqual(logged[0], 'vexo: on_error raised while reporting: '
+                                    'vexo: batch rejected with HTTP 400: {"success": false, "message": "bad batch"}')
+        self.assertTrue(logged[1].startswith("vexo: on_error raised while reporting: "
+                                             "vexo: message dropped, it can't be sent as JSON: Out of range float"))
 
     def raising_on_error(self, error):
-        raise RuntimeError("callback failed on: %s" % error)
+        # It doesn't repeat what it was reporting, as a logger that isn't set up wouldn't: the SDK logs that.
+        raise RuntimeError("callback failed")
+
+    def assert_logged_while_reporting(self, logs, errors):
+        self.assertCountEqual([(r.getMessage(), str(r.exc_info[1])) for r in logs.records],
+                              [("vexo: on_error raised while reporting: " + error, "callback failed") for error in errors])
 
     def test_sends_failed_messages_again_and_capture_returns_when_on_error_raises(self):
         # Reaching on_error directly, a report of dropped messages would end the send before the resend, and a message
@@ -733,14 +743,14 @@ class VexoTest(unittest.TestCase):
             vexo.capture(Overtaking(), "overtaken")
             vexo.capture("u", "after shutdown")
         self.assertEqual(self.batches(), [["dropped", "failed"], ["failed"]])
-        self.assertEqual([str(r.exc_info[1]) for r in logs.records], ["callback failed on: " + error for error in [
+        self.assert_logged_while_reporting(logs, [
             "vexo: the queue is full; message dropped",
             "vexo: capture needs a distinct_id and an event",
             "vexo: message dropped, it can't be read or converted: unreadable",
             "vexo: message dropped, it is larger than 5 MB",
             "vexo: the server dropped 1 message(s): too old",
             "vexo: the client is shut down; message dropped",
-            "vexo: the client is shut down; message dropped"]])
+            "vexo: the client is shut down; message dropped"])
 
     def test_shutdown_called_from_on_error_aborts_the_send_in_progress_at_its_deadline(self):
         # A body that keeps arriving: each byte arrives within `timeout`, which bounds only each read.
@@ -787,10 +797,10 @@ class VexoTest(unittest.TestCase):
             vexo.capture("u", "b")
             vexo.shutdown()
         self.assertEqual(self.batches(), [["a"]])
-        self.assertEqual([str(r.exc_info[1]) for r in logs.records], ["callback failed on: " + error for error in [
+        self.assert_logged_while_reporting(logs, [
             "vexo: batch sent, but its HTTP 200 response couldn't be read: "
             "IncompleteRead(11 bytes read, 89 more expected)",
-            "vexo: shutdown deadline reached; 1 message(s) dropped"]])
+            "vexo: shutdown deadline reached; 1 message(s) dropped"])
 
     def test_sends_an_object_whose_attribute_lookup_raises_as_its_str(self):
         # Not a NumPy value: _json_value mustn't read attributes off an object of the caller's that it doesn't know.

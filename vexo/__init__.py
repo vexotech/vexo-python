@@ -440,7 +440,7 @@ class Vexo:
         try:
             self.on_error(error)
         except Exception:  # noqa: BLE001 -- the caller's callback can raise anything
-            log.exception("vexo: on_error raised")
+            log.exception("vexo: on_error raised while reporting: %s", error)  # the report is lost otherwise
 
     def _track(self, sock):
         self._socket = sock
