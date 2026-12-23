@@ -180,6 +180,7 @@ class Vexo:
         self._draining_thread = None
         # The socket of the last request, which a forked child must not abort: the parent may still be using it.
         self._socket = None
+        self._aborted = None  # the socket _abort_request() shut down
         self._wake = threading.Event()
         self._interrupt = threading.Event()
         self._worker = threading.Thread(target=self._run, name="vexo-flush", daemon=True)
@@ -278,12 +279,16 @@ class Vexo:
         the deadline (each one's timeout is capped there) reports that timeout first."""
         abort = threading.Timer(self._remaining(deadline) + ABORT_GRACE_SECONDS, self._abort_request)
         abort.daemon = True
-        abort.start()
+        try:
+            abort.start()
+        except RuntimeError:  # Python 3.12.0 and 3.12.1 can't start a thread at exit: `timeout` still bounds each step
+            abort = None
         try:
             self._drain(deadline, limit)
         finally:
-            abort.cancel()
-            abort.join()  # an abort already under way ends before the worker can start a request
+            if abort:
+                abort.cancel()
+                abort.join()  # an abort already under way ends before the worker can start a request
 
     # Up to flush_at messages, and up to `limit`, that fit in one request body.
     def _next_batch(self, limit=None):
@@ -377,9 +382,9 @@ class Vexo:
             except (OSError, http.client.HTTPException) as error:
                 raise _UnreadResponse("vexo: batch sent, but its HTTP %d response couldn't be read: %s"
                                       % (response.status, _reason(error))) from error
-            # The deadline aborts a read that would outlast it, and a body that ends when the connection closes then
-            # looks complete (SPEC C25).
-            if self._remaining(deadline) <= 0:
+            # An abort at the deadline ends the read, and a body that ends when the connection closes then looks
+            # complete (SPEC C25).
+            if self._aborted is not None and self._aborted is self._socket:
                 raise _UnreadResponse("vexo: batch sent, but its HTTP %d response couldn't be read: the shutdown "
                                       "deadline cut it off" % response.status)
         return _response_data(body)
@@ -411,6 +416,7 @@ class Vexo:
         """Abort the request in flight, including the read of its response."""
         sock = self._socket
         if sock:
+            self._aborted = sock
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -451,10 +457,14 @@ class _TrackConnections:
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
     """Reports a redirect instead of following it (SPEC C26): urllib would resend the POST as a GET without its body
-    after a 301, 302, or 303, and a 200 to that GET would count as delivered."""
+    after a 301, 302, or 303, and a 200 to that GET would count as delivered. Declining every 3xx leaves it to the
+    default handler, which raises it as an HTTPError without parsing Location: one that doesn't parse is reported
+    the same way."""
 
-    def redirect_request(self, *args):
+    def http_error_302(self, request, response, code, message, headers):
         return None
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 class _TrackedHTTPHandler(_TrackConnections, urllib.request.HTTPHandler):

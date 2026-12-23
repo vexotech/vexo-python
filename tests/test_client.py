@@ -5,6 +5,7 @@ import multiprocessing
 import os
 import queue
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,7 @@ BREAK_OFF = object()
 STALL = object()
 STALL_UNFRAMED = object()
 DRIP = object()
+LATE = object()  # the headers and part of the body, then the rest 0.6 s later
 NOT_HTTP = object()
 # The client a Pool task uses: inherited through fork, or created in the child by _create_pool_client.
 _pool_client = None
@@ -104,7 +106,7 @@ def _capture_after_the_target_returns(host):
 class FakeApi:
     """A local API that records each batch request and answers with the next scripted response."""
 
-    def __init__(self, responses=None, delay=0):
+    def __init__(self, responses=None, delay=0, tls=None):
         self.requests = []
         self.gets = 0  # a client that follows a redirect resends the POST as a GET
         self.delay = delay
@@ -141,7 +143,8 @@ class FakeApi:
                             break
                     self.close_connection = True
                     return
-                if payload is None:
+                late = payload is LATE
+                if payload is None or late:
                     payload = {"success": True, "code": 200, "data": {"accepted": len(body["batch"]), "dropped": []}}
                 data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
                 self.send_response(status)
@@ -150,6 +153,11 @@ class FakeApi:
                 for name, value in headers.items():
                     self.send_header(name, value)
                 self.end_headers()
+                if late:
+                    self.wfile.write(data[:10])
+                    self.wfile.flush()
+                    time.sleep(0.6)
+                    data = data[10:]
                 self.wfile.write(data)
 
             def do_GET(self):
@@ -166,12 +174,27 @@ class FakeApi:
                 pass
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*tls)
+            self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.host = "http://127.0.0.1:%d" % self.server.server_address[1]
+        self.host = "%s://127.0.0.1:%d" % ("https" if tls else "http", self.server.server_address[1])
 
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+def _self_signed_cert(directory):
+    """(certificate, key) files for a test TLS server, made with the openssl command; None without it."""
+    cert, key = os.path.join(directory, "cert.pem"), os.path.join(directory, "key.pem")
+    try:
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert,
+                        "-days", "1", "-subj", "/CN=127.0.0.1"], check=True, capture_output=True)
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return cert, key
 
 
 class VexoTest(unittest.TestCase):
@@ -365,23 +388,33 @@ class VexoTest(unittest.TestCase):
         # The send that on_error interrupted went on with the next batch.
         self.assertEqual([r["body"]["batch"][0]["event"] for r in self.api.requests], ["rejected", "next"])
 
-    def test_does_not_follow_a_redirect_and_reports_it_without_opening_the_circuit(self):
-        for status in (301, 308):
-            with self.subTest(status=status):
-                vexo = self.client([(status, {"Location": "/v1/batch"}, None), (500, {"Retry-After": "0"}, None)])
-                vexo.capture("u", "moved")
-                vexo.flush()
-                vexo.capture("u", "next")
-                vexo.flush()
+    def test_does_not_follow_a_redirect_and_reports_it_without_changing_the_circuit(self):
+        message = "vexo: batch rejected with HTTP %d: the SDK doesn't follow redirects; check the host setting"
+        at = {"Location": "/v1/batch"}
+        cases = (("301", 301, at, None, message + " (Location: /v1/batch)"),
+                 ("308", 308, at, None, message + " (Location: /v1/batch)"),
+                 ("302 without a Location", 302, {}, None, message),
+                 # urllib's redirect handler would parse it, and raise ValueError.
+                 ("301 whose Location doesn't parse", 301, {"Location": "http://[::1"}, None,
+                  message + " (Location: http://[::1)"),
+                 ("307 whose body breaks off", 307, at, BREAK_OFF, message + " (Location: /v1/batch)"))
+        for name, status, headers, payload, want in cases:
+            with self.subTest(name):
+                retry = (500, {"Retry-After": "0"}, None)
+                vexo = self.client([(status, headers, payload), retry, retry, (status, headers, payload), retry],
+                                   max_retries=1)
+                for event in ("moved", "next", "again", "last"):
+                    vexo.capture("u", event)
+                    vexo.flush()
 
-                # The redirect isn't followed or retried, and "next" still gets its retry after the 500.
-                self.assertEqual(self.batches(), [["moved"], ["next"], ["next"]])
+                # Each redirect is reported, not followed or retried. It doesn't open the circuit: "next" still gets
+                # its retry, and uses it up. Nor does it close the circuit "next" opened: "last" gets a single attempt.
+                self.assertEqual(self.batches(), [["moved"], ["next"], ["next"], ["again"], ["last"]])
                 self.assertEqual(self.api.gets, 0)
-                self.assertEqual(len(self.errors), 1)
-                self.assertEqual(self.errors[0].status, status)
-                self.assertEqual(str(self.errors[0]), "vexo: batch rejected with HTTP %d: the SDK doesn't follow "
-                                 "redirects; check the host setting (Location: /v1/batch)" % status)
-                self.assertEqual([m["event"] for m in self.errors[0].batch], ["moved"])
+                self.assertEqual([getattr(error, "status", None) for error in self.errors], [status, 500, status, 500])
+                for error, event in ((self.errors[0], "moved"), (self.errors[2], "again")):
+                    self.assertEqual(str(error), want % status)
+                    self.assertEqual([m["event"] for m in error.batch], [event])
 
     def test_retries_a_reply_that_is_not_http(self):
         vexo = self.client([(200, {}, NOT_HTTP)])
@@ -711,6 +744,57 @@ class VexoTest(unittest.TestCase):
                 self.assertEqual(len(self.errors), 1)
                 self.assertTrue(str(self.errors[0]).startswith(
                     "vexo: batch sent, but its HTTP 200 response couldn't be read: "), self.errors[0])
+                if name == "exit send":
+                    # The exit send leaves the client open, and the abort doesn't touch its later requests.
+                    vexo.capture("u", "b")
+                    vexo.flush()
+                    self.assertEqual(self.batches()[-1], ["b"])
+                    self.assertEqual(len(self.errors), 1)
+
+    def test_shutdown_aborts_the_workers_body_read_over_tls_at_the_deadline(self):
+        # The API is HTTPS: the TLS socket, which wraps the connection's socket and detaches it, is what an abort
+        # must shut down.
+        with tempfile.TemporaryDirectory() as directory:
+            tls = _self_signed_cert(directory)
+            if tls is None:
+                self.skipTest("needs the openssl command")
+            self.api = FakeApi([(200, {}, STALL)], tls=tls)
+        self.addCleanup(self.api.close)
+        trust = mock.patch("ssl._create_default_https_context", ssl._create_unverified_context)
+        trust.start()
+        self.addCleanup(trust.stop)
+        self.errors = []
+        vexo = Vexo("test-key", host=self.api.host, flush_at=1, flush_interval=60, timeout=30, shutdown_timeout=0.5,
+                    on_error=self.errors.append)
+        self.addCleanup(vexo.shutdown)
+        vexo.capture("u", "a")
+        self.wait_for_requests(1)
+        time.sleep(0.1)  # the worker has the headers and waits for the rest of the body (STALL: 2 s)
+
+        started = time.monotonic()
+        vexo.shutdown()
+
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(len(self.errors), 1)
+        self.assertTrue(str(self.errors[0]).startswith(
+            "vexo: batch sent, but its HTTP 200 response couldn't be read: "), self.errors[0])
+
+    def test_accepts_a_body_that_ends_after_the_deadline_before_the_send_is_aborted(self):
+        # The headers arrive at 0.6 s and the body ends at 1.2 s: past the 1 s deadline, but before the abort.
+        vexo = self.client([(200, {}, LATE)], delay=0.6, timeout=2, shutdown_timeout=1)
+        vexo.capture("u", "a")
+        vexo.shutdown()
+        self.assertEqual(len(self.api.requests), 1)
+        self.assertEqual(self.errors, [])
+
+    def test_the_exit_send_still_sends_when_no_thread_can_start(self):
+        # Python 3.12.0 and 3.12.1 can't start a thread at exit, where the exit send runs.
+        with mock.patch.object(threading.Timer, "start", side_effect=RuntimeError("can't create new thread")):
+            vexo = self.client()
+            vexo.capture("u", "a")
+            vexo.shutdown()
+        self.assertEqual(self.batches(), [["a"]])
+        self.assertEqual(self.errors, [])
 
     def test_shutdown_aborts_the_workers_request_stuck_in_an_https_proxys_connect(self):
         silent = socket.socket()  # a proxy that accepts the connection and never answers CONNECT
