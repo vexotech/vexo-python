@@ -410,11 +410,11 @@ class VexoTest(unittest.TestCase):
         api = FakeApi()
         self.addCleanup(api.close)
         self.errors = []
-        for host in [" %s/ \n" % api.host, "%s /" % api.host]:
+        for host in [" %s/ \n" % api.host, "%s /" % api.host, "%s/\r/" % api.host]:
             vexo = Vexo("test-key", host=host, flush_interval=60, on_error=self.errors.append)
             vexo.capture("u", "e")
             vexo.shutdown()
-        self.assertEqual([r["path"] for r in api.requests], ["/v1/batch", "/v1/batch"])
+        self.assertEqual([r["path"] for r in api.requests], ["/v1/batch", "/v1/batch", "/v1/batch"])
         self.assertEqual(self.errors, [])
 
     def test_takes_an_unset_empty_or_blank_host_as_the_default_host(self):
@@ -428,7 +428,7 @@ class VexoTest(unittest.TestCase):
         api = FakeApi()
         self.addCleanup(api.close)
         self.errors = []
-        vexo = Vexo(" test-key\n", host=api.host, flush_interval=60, on_error=self.errors.append)
+        vexo = Vexo(" test-key\r\n", host=api.host, flush_interval=60, on_error=self.errors.append)  # a CRLF key file
         self.addCleanup(vexo.shutdown)
         vexo.capture("u", "e")
         vexo.flush()
