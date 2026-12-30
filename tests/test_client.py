@@ -22,7 +22,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-from vexo import Vexo, VexoError
+from vexo import SHUT_DOWN, Vexo, VexoError
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # A child process's PYTHONPATH: the package, and the site file that loads the loopback-only guard.
@@ -1421,19 +1421,124 @@ class VexoTest(unittest.TestCase):
 
     def test_puts_a_batch_back_in_the_queue_when_an_exit_ends_its_send(self):
         # A SystemExit or KeyboardInterrupt (a signal handler's, during flush(), say) ended the send: the batch was
-        # neither sent nor reported. It goes back to the head of the queue, so shutdown() sends it.
+        # neither sent nor reported. It goes back to the head of the queue, ahead of a message another thread queued
+        # meanwhile, so shutdown() sends them in order.
         for exit_error in (SystemExit(0), KeyboardInterrupt()):
             with self.subTest(type(exit_error).__name__):
                 vexo = self.client()
                 vexo.capture("u", "a")
                 vexo.capture("u", "b")
-                with mock.patch.object(vexo, "_post", side_effect=exit_error):
+
+                def post(batch, deadline=None, exit_error=exit_error, vexo=vexo):
+                    vexo.capture("u", "c")
+                    raise exit_error
+
+                with mock.patch.object(vexo, "_post", side_effect=post):
                     with self.assertRaises(type(exit_error)):
                         vexo.flush()
-                vexo.capture("u", "c")
                 vexo.shutdown()
                 self.assertEqual(self.batches(), [["a", "b", "c"]])
                 self.assertEqual(self.errors, [])
+
+    def test_does_not_put_back_a_batch_shutdown_reported_when_an_exit_then_ends_its_send(self):
+        # shutdown() gave up on the send and reported the batch; the exit that ends the send later leaves it out of
+        # the queue, where it would be reported again.
+        posting = threading.Event()
+        release = threading.Event()
+
+        def post(batch, deadline=None):
+            posting.set()
+            release.wait(5)
+            raise SystemExit(0)
+
+        vexo = self.client(shutdown_timeout=0.3)
+        with mock.patch.object(vexo, "_post", side_effect=post):
+            vexo.capture("u", "a")
+            sender = threading.Thread(target=vexo.flush)  # the SystemExit ends this thread quietly
+            sender.start()
+            self.assertTrue(posting.wait(5))
+            vexo.shutdown()
+            release.set()
+            sender.join(5)
+        self.assertEqual(vexo._queue, [])
+        self.assertEqual([(str(e), [m["event"] for m in e.batch]) for e in self.errors],
+                         [("vexo: shutdown deadline reached before the batch was sent", ["a"])])
+
+    def test_shutdown_from_a_signal_handler_does_not_wait_for_a_lock_its_thread_holds(self):
+        # A signal handler (SIGTERM's, say) that calls shutdown() runs on the main thread, which may hold one of the
+        # client's locks: capture() holds the queue's, flush() the sender's, and shutdown() the abort's while it ends
+        # the worker's request. With locks that aren't reentrant, shutdown() waited for capture()'s and the abort's
+        # forever, and for flush()'s until its deadline, then dropped the queue. A call that holds the lock stands in
+        # for the signal: the queue's len(), the drain flush() starts, and the socket's fileno().
+        self.client()
+        script = textwrap.dedent('''
+            import sys, threading
+            from vexo import Vexo
+            case, reports = sys.argv[2], []
+            vexo = Vexo("test-key", host=sys.argv[1], flush_interval=60, shutdown_timeout=1,
+                        flush_at=1 if case == "abort" else 100, on_error=lambda e: reports.append(str(e)))
+            fired = []
+
+            def handler():
+                if not fired:
+                    fired.append(True)
+                    vexo.shutdown()
+
+            class Queue(list):
+                def __len__(self):
+                    handler()
+                    return list.__len__(self)
+
+            class Socket:
+                def fileno(self):
+                    handler()
+                    return -1
+
+            if case == "capture":
+                vexo.capture("u", "before")
+                vexo._queue = Queue(vexo._queue)
+                vexo.capture("u", "during")
+            elif case == "flush":
+                drain = vexo._drain
+                vexo._drain = lambda *args: (handler(), drain(*args))
+                vexo.capture("u", "before")
+                vexo.flush()
+            else:
+                stuck = threading.Event()
+                vexo._post = lambda batch, deadline=None: (stuck.set(), threading.Event().wait(30))
+                vexo.capture("u", "before")
+                stuck.wait(5)
+                vexo._socket = Socket()
+                vexo.shutdown()
+            print(reports)
+        ''')
+        env = dict(os.environ, PYTHONPATH=CHILD_PATH, no_proxy="*")
+        for case, reports, batches in (("capture", [SHUT_DOWN], [["before"]]), ("flush", [], [["before"]]),
+                                       ("abort", ["vexo: shutdown deadline reached before the batch was sent"], [])):
+            with self.subTest(case):
+                self.api.requests.clear()
+                child = subprocess.run([sys.executable, "-c", script, self.api.host, case], env=env,
+                                       capture_output=True, text=True, timeout=20)
+                self.assertEqual((child.returncode, child.stdout.strip()), (0, repr(reports)), child.stderr)
+                self.assertEqual(self.batches(), batches)
+
+    @unittest.skipUnless(HAS_MULTIPROCESS, "needs the multiprocess package")
+    def test_shuts_down_at_exit_before_the_multiprocess_finalizers_run(self):
+        # The constructor imports multiprocess.util, which registers multiprocess's own exit hook: registered after
+        # the client's, it ran first, and its finalizers (a Queue's close, say) ran before the client's exit send, so
+        # what on_error wrote to was closed.
+        script = textwrap.dedent('''
+            import multiprocess
+            from vexo import Vexo
+            vexo = Vexo("test-key", host="http://127.0.0.1:9", flush_interval=60, max_retries=0,
+                        on_error=lambda error: print("on_error", flush=True))
+            import multiprocess.util
+            multiprocess.util.Finalize(None, lambda: print("finalizer", flush=True), exitpriority=10)
+            vexo.capture("u", "e")
+        ''')
+        env = dict(os.environ, PYTHONPATH=CHILD_PATH, no_proxy="*")
+        child = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(child.stdout.split(), ["on_error", "finalizer"], child.stderr)
 
     def test_an_abort_that_fires_as_its_send_ends_does_not_reach_the_next_request(self):
         # The body ends at 1.2 s, just after the abort fires at the 1 s deadline (no grace), and before the abort

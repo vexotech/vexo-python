@@ -81,6 +81,7 @@ class Vexo:
         self.on_error = on_error or (lambda error: log.error("%s", error))
 
         self._closed = False
+        self._closing_thread = None  # the thread that called shutdown() first
         # Set by a batch that used up its retries: later batches get one attempt until a request succeeds.
         self._circuit_open = False
         self._deadline = None
@@ -89,9 +90,6 @@ class Vexo:
                                                    _TrackedHTTPHandler(self._track, self._request_time_left),
                                                    _TrackedHTTPSHandler(self._track, self._request_time_left))
         self._reset_state()
-        # atexit shuts the client down at exit in the usual order: before the exit hooks registered earlier, such as
-        # one that closes what on_error writes to. A forked child (gunicorn) that ends with sys.exit runs it too.
-        atexit.register(self.shutdown)
         # A multiprocessing child process started with fork or forkserver doesn't run the atexit hooks it inherits,
         # and before Python 3.13 it runs none, so a finalizer covers it. register_after_fork adds one for a client that
         # exists when multiprocessing starts the child: inherited through fork, or created while a forkserver child
@@ -99,6 +97,11 @@ class Vexo:
         # spawn child ends with sys.exit, so its atexit hook shuts the client down in any case.
         self._exit_sends = set()
         self._register_exit_sends()
+        # atexit shuts the client down at exit in the usual order: before the exit hooks registered earlier, such as
+        # one that closes what on_error writes to. A forked child (gunicorn) that ends with sys.exit runs it too.
+        # Registered after the exit sends, whose import of a package's util adds that package's exit hook, which
+        # runs its finalizers (a Queue's close, say): the client shuts down before it.
+        atexit.register(self.shutdown)
         if hasattr(os, "register_at_fork"):
             # A package imported after the client was created gets the exit send before it forks a child. A forked
             # child gets its own thread and locks; the parent keeps sending what it queued before the fork.
@@ -169,6 +172,7 @@ class Vexo:
         first = self._deadline is None
         if first:
             self._deadline = time.monotonic() + self.shutdown_timeout
+            self._closing_thread = threading.get_ident()
         self._closed = True
         self._wake.set()
         if self._draining_thread == threading.get_ident():
@@ -203,13 +207,14 @@ class Vexo:
 
     def _reset_state(self):
         self._queue = []
-        self._lock = threading.Lock()
-        self._send_lock = threading.Lock()
+        # Reentrant: a signal handler that calls shutdown() or flush() runs on a thread that may hold one already.
+        self._lock = threading.RLock()
+        self._send_lock = threading.RLock()
         self._draining_thread = None
         # The socket of the last request, which a forked child must not abort: the parent may still be using it.
         self._socket = None
         self._aborted = None  # the socket _abort_request() shut down, or _PENDING
-        self._abort_lock = threading.Lock()
+        self._abort_lock = threading.RLock()
         self._request_deadline = None
         self._in_flight = None  # the batch being sent, reported by whichever of _drain() and shutdown() takes it
         self._wake = threading.Event()
@@ -259,13 +264,21 @@ class Vexo:
         if size + BATCH_ENVELOPE_BYTES > MAX_BODY_BYTES:
             self._notify(VexoError("vexo: message dropped, it is larger than 5 MB"))
             return
+        entry = (message, body, size)
         with self._lock:
             # shutdown() sets _closed before it sends the queue, which it takes under this lock, so a message that
             # shutdown() overtook while this one was being built is reported here, not left in a queue nothing sends.
             closed = self._closed
             full = len(self._queue) >= self.max_queue_size
             if not closed and not full:
-                self._queue.append((message, body, size))
+                self._queue.append(entry)
+                # A signal handler on this thread can call shutdown() inside this block (the locks are reentrant, so
+                # it doesn't deadlock): once it has sent the queue, this message would be left in it. Another thread's
+                # shutdown() can't take the queue until this block ends, so it sends the message.
+                nested = self._closed and self._closing_thread == threading.get_ident()
+                if nested and self._queue and self._queue[-1] is entry:
+                    self._queue.pop()
+                    closed = True
             ready = len(self._queue) >= self.flush_at
         if closed:
             self._notify(VexoError(SHUT_DOWN))
