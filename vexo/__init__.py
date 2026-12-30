@@ -59,11 +59,13 @@ class Vexo:
 
     def __init__(self, api_key, host=DEFAULT_HOST, flush_at=100, flush_interval=10.0, max_retries=3,
                  max_queue_size=10000, timeout=10.0, shutdown_timeout=10.0, on_error=None):
-        if isinstance(api_key, str):
-            # A key read from a file or an environment variable often ends with a newline, which no header allows.
-            api_key = api_key.strip()
         if not api_key:
             raise ValueError("vexo: an API key is required")
+        if isinstance(api_key, str):
+            # A key read from a file or an environment variable often ends with a newline, which no header allows. A
+            # key of only whitespace is accepted, as before: an error here could stop a program that starts today, and
+            # the API rejects each batch it sends, which reaches on_error.
+            api_key = api_key.strip()
         self.api_key = api_key
         # A host that's empty, only whitespace, or None (an unset environment variable) selects the default. Any other
         # loses whitespace around it and slashes at its end, in any mix, as a .env file can leave them, which would land

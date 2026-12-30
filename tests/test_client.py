@@ -434,8 +434,17 @@ class VexoTest(unittest.TestCase):
         vexo.flush()
         self.assertEqual([r["headers"]["X-Api-Key"] for r in api.requests], ["test-key"])
         self.assertEqual(self.errors, [])
+        # A key of only whitespace is accepted, as on main, and the API's rejection of each batch is reported.
+        rejecting = FakeApi([(401, {}, b'{"success":false,"code":401}')])
+        self.addCleanup(rejecting.close)
+        vexo = Vexo(" \n", host=rejecting.host, flush_interval=60, on_error=self.errors.append)
+        self.addCleanup(vexo.shutdown)
+        vexo.capture("u", "e")
+        vexo.flush()
+        self.assertEqual([r["headers"]["X-Api-Key"] for r in rejecting.requests], [""])
+        self.assertEqual([getattr(e, "status", None) for e in self.errors], [401])
         with self.assertRaises(ValueError):
-            Vexo(" \n")
+            Vexo("")
 
     def test_sends_a_datetime_at_its_exact_millisecond(self):
         # 1096707882.534 * 1000 is 1096707882533.9999 as a float.
