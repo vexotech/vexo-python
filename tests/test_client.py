@@ -1566,21 +1566,33 @@ class VexoTest(unittest.TestCase):
 
     @unittest.skipUnless(HAS_MULTIPROCESS, "needs the multiprocess package")
     def test_shuts_down_at_exit_before_the_multiprocess_finalizers_run(self):
-        # The constructor imports multiprocess.util, which registers multiprocess's own exit hook: registered after
-        # the client's, it ran first, and its finalizers (a Queue's close, say) ran before the client's exit send, so
-        # what on_error wrote to was closed.
+        # Importing multiprocess.util registers multiprocess's own exit hook: registered after the client's, it ran
+        # first, and its finalizers (a Queue's close, say) ran before the client's exit send, so what on_error wrote
+        # to was closed. The constructor imports it when multiprocess is imported first; otherwise the next fork (a
+        # pathos pool's, say) does.
         script = textwrap.dedent('''
-            import multiprocess
+            import os, sys
+            if sys.argv[1] == "before":
+                import multiprocess
             from vexo import Vexo
             vexo = Vexo("test-key", host="http://127.0.0.1:9", flush_interval=60, max_retries=0,
                         on_error=lambda error: print("on_error", flush=True))
             import multiprocess.util
             multiprocess.util.Finalize(None, lambda: print("finalizer", flush=True), exitpriority=10)
+            if sys.argv[1] == "after":
+                pid = os.fork()
+                if pid == 0:
+                    os._exit(0)
+                os.waitpid(pid, 0)
             vexo.capture("u", "e")
         ''')
         env = dict(os.environ, PYTHONPATH=CHILD_PATH, no_proxy="*")
-        child = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual((child.returncode, child.stdout.split()), (0, ["on_error", "finalizer"]), child.stderr)
+        for case in ("before", "after") if hasattr(os, "fork") else ("before",):
+            with self.subTest(case):
+                child = subprocess.run([sys.executable, "-c", script, case], env=env, capture_output=True, text=True,
+                                       timeout=60)
+                self.assertEqual((child.returncode, child.stdout.split()), (0, ["on_error", "finalizer"]),
+                                 child.stderr)
 
     def test_an_abort_that_fires_as_its_send_ends_does_not_reach_the_next_request(self):
         # The body ends at 1.2 s, just after the abort fires at the 1 s deadline (no grace), and before the abort
