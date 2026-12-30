@@ -324,8 +324,6 @@ class Vexo:
                     return
                 if limit is not None:
                     limit -= len(batch)
-                with self._abort_lock:
-                    self._in_flight = batch
                 try:
                     self._send(batch, deadline)
                 except Exception as error:  # noqa: BLE001 -- every send failure is reported, never raised
@@ -368,7 +366,8 @@ class Vexo:
             return None
         return abort
 
-    # Up to flush_at messages, and up to `limit`, that fit in one request body.
+    # Up to flush_at messages, and up to `limit`, that fit in one request body: taken off the queue, and marked in
+    # flight.
     def _next_batch(self, limit=None):
         with self._lock:
             size, count = BATCH_ENVELOPE_BYTES, 0
@@ -379,6 +378,8 @@ class Vexo:
                 count += 1
             batch = self._queue[:count]
             del self._queue[:count]
+            with self._abort_lock:
+                self._in_flight = batch or None
         return batch
 
     def _drop_queue(self, limit=None):
