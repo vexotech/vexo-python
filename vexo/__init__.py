@@ -7,8 +7,10 @@ import http.client
 import importlib
 import json
 import logging
-import multiprocessing
-import multiprocessing.util
+# Imported for their effects: _register_exit_sends finds multiprocessing in sys.modules, and the exit hook that
+# multiprocessing.util registers as it's imported runs after every client's shutdown().
+import multiprocessing  # noqa: F401
+import multiprocessing.util  # noqa: F401
 import numbers
 import os
 import random
@@ -194,7 +196,9 @@ class Vexo:
         if self._waits_for_itself():
             self._deferred[threading.get_ident()] = self.shutdown
             return
-        if self._worker.is_alive():
+        if self._worker.is_alive() and not self._send_lock._is_owned():
+            # When this thread holds the sender's lock (a signal handler's call as flush() begins or ends), the worker
+            # isn't sending: it can only be waiting for this thread.
             self._worker.join(self._remaining())
         if not self._send_lock.acquire(timeout=self._remaining()):
             # The worker is still sending at the deadline: end its backoff wait or abort its request, so it reports

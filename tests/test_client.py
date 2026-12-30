@@ -22,7 +22,7 @@ from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
-from vexo import SHUT_DOWN, Vexo, VexoError
+from vexo import Vexo, VexoError
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # A child process's PYTHONPATH: the package, and the site file that loads the loopback-only guard.
@@ -1484,6 +1484,9 @@ class VexoTest(unittest.TestCase):
             def handler():
                 if not fired:
                     fired.append(True)
+                    if case == "drain-busy":  # the worker wakes, as when another thread's capture() reaches flush_at,
+                        vexo._wake.set()  # and waits for the sender's lock, which this thread holds
+                        time.sleep(0.3)
                     vexo.flush() if case.endswith("flush") else vexo.shutdown()
                     if case == "other-flush":  # another thread's capture() as this one lets go of the lock
                         wake = vexo._wake.set
@@ -1512,7 +1515,7 @@ class VexoTest(unittest.TestCase):
                 time.sleep(0.3)
                 vexo._queue = Queue(vexo._queue)
                 vexo.capture("u", "during")
-            elif case == "drain":
+            elif case.startswith("drain"):
                 drain = vexo._drain
                 vexo._drain = lambda *args: (handler(), drain(*args))
                 vexo.capture("u", "before")
@@ -1533,6 +1536,7 @@ class VexoTest(unittest.TestCase):
                 ("busy-flush", [], [["before"], ["during"]]),
                 ("other-flush", [], [["before"], ["during"], ["other"]]),
                 ("drain", [], [["before"]]),
+                ("drain-busy", [], [["before"]]),
                 ("abort", ["vexo: shutdown deadline reached before the batch was sent"], []),
                 ("abort-flush", ["vexo: shutdown deadline reached before the batch was sent"], [])):
             with self.subTest(case):
@@ -1576,7 +1580,7 @@ class VexoTest(unittest.TestCase):
         ''')
         env = dict(os.environ, PYTHONPATH=CHILD_PATH, no_proxy="*")
         child = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(child.stdout.split(), ["on_error", "finalizer"], child.stderr)
+        self.assertEqual((child.returncode, child.stdout.split()), (0, ["on_error", "finalizer"]), child.stderr)
 
     def test_an_abort_that_fires_as_its_send_ends_does_not_reach_the_next_request(self):
         # The body ends at 1.2 s, just after the abort fires at the 1 s deadline (no grace), and before the abort
