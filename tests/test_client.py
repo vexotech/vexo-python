@@ -713,7 +713,7 @@ class VexoTest(unittest.TestCase):
         vexo.flush_at = 1  # three requests, each sent by this thread's flush()
         vexo.flush()
         self.assertEqual(self.batches(), [["a"], ["b"], ["c"]])
-        timers = [t for t in threading.enumerate() if getattr(t, "function", None) == vexo._abort_request]
+        timers = [t for t in threading.enumerate() if getattr(t, "function", None) == vexo._abort]
         self.assertEqual(len(timers), 1)
 
     def test_shutdown_gives_up_at_its_deadline_while_connecting_to_a_host_with_several_addresses(self):
@@ -1464,25 +1464,38 @@ class VexoTest(unittest.TestCase):
         self.assertEqual([(str(e), [m["event"] for m in e.batch]) for e in self.errors],
                          [("vexo: shutdown deadline reached before the batch was sent", ["a"])])
 
-    def test_shutdown_from_a_signal_handler_does_not_wait_for_a_lock_its_thread_holds(self):
-        # A signal handler (SIGTERM's, say) that calls shutdown() runs on the main thread, which may hold one of the
-        # client's locks: capture() holds the queue's, flush() the sender's, and shutdown() the abort's while it ends
-        # the worker's request. With locks that aren't reentrant, shutdown() waited for capture()'s and the abort's
-        # forever, and for flush()'s until its deadline, then dropped the queue. A call that holds the lock stands in
-        # for the signal: the queue's len(), the drain flush() starts, and the socket's fileno().
-        self.client()
+    def test_a_signal_handlers_flush_or_shutdown_does_not_wait_for_a_lock_its_thread_holds(self):
+        # A signal handler (SIGTERM's, say) runs on the main thread, which may hold one of the client's locks. Inside
+        # capture(), which holds the queue's, the worker can't finish its send: flush() waited for it forever, and
+        # shutdown() until its deadline, then dropped what capture() queued. Inside shutdown()'s abort of the worker's
+        # request, which holds the abort lock, shutdown() waited forever. capture() now makes the call once it lets go
+        # of the lock. A shutdown() as this thread's flush() begins sends the queue itself. A call that runs while the
+        # lock is held stands in for the signal: the queue's len(), the drain flush() starts, the socket's fileno().
         script = textwrap.dedent('''
-            import sys, threading
+            import sys, threading, time
             from vexo import Vexo
             case, reports = sys.argv[2], []
-            vexo = Vexo("test-key", host=sys.argv[1], flush_interval=60, shutdown_timeout=1,
-                        flush_at=1 if case == "abort" else 100, on_error=lambda e: reports.append(str(e)))
+            busy = case.startswith(("busy", "other"))  # the worker is sending, so it holds the sender's lock
+            vexo = Vexo("test-key", host=sys.argv[1], flush_interval=60, shutdown_timeout=2,
+                        flush_at=1 if busy or case.startswith("abort") else 100,
+                        on_error=lambda e: reports.append(str(e)))
             fired = []
 
             def handler():
                 if not fired:
                     fired.append(True)
-                    vexo.shutdown()
+                    vexo.flush() if case.endswith("flush") else vexo.shutdown()
+                    if case == "other-flush":  # another thread's capture() as this one lets go of the lock
+                        wake = vexo._wake.set
+                        vexo._wake.set = lambda: (setattr(vexo._wake, "set", wake), other.start(), other.join(), wake())
+
+            def capture_other():
+                started = time.monotonic()
+                vexo.capture("u", "other")
+                if time.monotonic() - started > 0.5:
+                    reports.append("the other thread made the call")
+
+            other = threading.Thread(target=capture_other)
 
             class Queue(list):
                 def __len__(self):
@@ -1494,11 +1507,12 @@ class VexoTest(unittest.TestCase):
                     handler()
                     return -1
 
-            if case == "capture":
+            if case in ("capture", "busy", "busy-flush", "other-flush"):
                 vexo.capture("u", "before")
+                time.sleep(0.3)
                 vexo._queue = Queue(vexo._queue)
                 vexo.capture("u", "during")
-            elif case == "flush":
+            elif case == "drain":
                 drain = vexo._drain
                 vexo._drain = lambda *args: (handler(), drain(*args))
                 vexo.capture("u", "before")
@@ -1510,17 +1524,41 @@ class VexoTest(unittest.TestCase):
                 stuck.wait(5)
                 vexo._socket = Socket()
                 vexo.shutdown()
-            print(reports)
+            print([reports, len(vexo._queue)])  # the call was made: nothing is left in the queue
         ''')
         env = dict(os.environ, PYTHONPATH=CHILD_PATH, no_proxy="*")
-        for case, reports, batches in (("capture", [SHUT_DOWN], [["before"]]), ("flush", [], [["before"]]),
-                                       ("abort", ["vexo: shutdown deadline reached before the batch was sent"], [])):
+        for case, reports, batches in (
+                ("capture", [], [["before", "during"]]),
+                ("busy", [], [["before"], ["during"]]),
+                ("busy-flush", [], [["before"], ["during"]]),
+                ("other-flush", [], [["before"], ["during"], ["other"]]),
+                ("drain", [], [["before"]]),
+                ("abort", ["vexo: shutdown deadline reached before the batch was sent"], []),
+                ("abort-flush", ["vexo: shutdown deadline reached before the batch was sent"], [])):
             with self.subTest(case):
-                self.api.requests.clear()
+                self.client(delay=1 if case.startswith(("busy", "other")) else 0)
                 child = subprocess.run([sys.executable, "-c", script, self.api.host, case], env=env,
                                        capture_output=True, text=True, timeout=20)
-                self.assertEqual((child.returncode, child.stdout.strip()), (0, repr(reports)), child.stderr)
+                self.assertEqual((child.returncode, child.stdout.strip()), (0, repr([reports, 0])), child.stderr)
                 self.assertEqual(self.batches(), batches)
+
+    def test_a_signal_handlers_shutdown_ends_this_threads_retry_wait_at_the_deadline(self):
+        # The wait began before shutdown() set the deadline, so only the abort could end it, and the abort ended only
+        # the request: flush() waited out the whole Retry-After. A wait that calls shutdown() stands in for the signal.
+        vexo = self.client([(503, {"Retry-After": "20"}, {"success": False})], max_retries=1, shutdown_timeout=1)
+        wait = vexo._interrupt.wait
+
+        def interrupted(seconds):
+            vexo._interrupt.wait = wait
+            vexo.shutdown()
+            return wait(seconds)
+
+        vexo._interrupt.wait = interrupted
+        vexo.capture("u", "a")
+        started = time.monotonic()
+        vexo.flush()
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual([getattr(e, "status", None) for e in self.errors], [503])
 
     @unittest.skipUnless(HAS_MULTIPROCESS, "needs the multiprocess package")
     def test_shuts_down_at_exit_before_the_multiprocess_finalizers_run(self):

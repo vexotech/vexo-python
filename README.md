@@ -98,7 +98,7 @@ Sends everything queued, blocking until the queue is empty. Called from `on_erro
 
 ### `vexo.shutdown()`
 
-Stops the background thread and sends everything queued, for up to `shutdown_timeout` seconds. Called from `on_error` while that thread is sending, it returns at once, and the send in progress goes on, by that deadline.
+Stops the background thread and sends everything queued, for up to `shutdown_timeout` seconds. Called from `on_error` while that thread is sending, it returns at once, and the send in progress goes on, by that deadline. A signal handler (for `SIGTERM`, say) can call it, or `flush()`: when the signal lands while the client is at work on that thread, the call doesn't wait for that work, which makes the call when it ends or goes on by the deadline.
 
 ## Errors and dropped messages
 

@@ -81,7 +81,7 @@ class Vexo:
         self.on_error = on_error or (lambda error: log.error("%s", error))
 
         self._closed = False
-        self._closing_thread = None  # the thread that called shutdown() first
+        self._deferred = {}  # by thread: a signal handler's flush() or shutdown() that capture() makes once it can
         # Set by a batch that used up its retries: later batches get one attempt until a request succeeds.
         self._circuit_open = False
         self._deadline = None
@@ -155,8 +155,17 @@ class Vexo:
         if self._draining_thread == threading.get_ident():
             # on_error called flush() while this thread sends the queue: that send goes on, with its own deadline.
             return
+        if self._waits_for_itself():
+            self._deferred[threading.get_ident()] = self.flush
+            return
         with self._send_lock:
             self._drain()
+
+    def _waits_for_itself(self):
+        """Whether a signal handler (SIGTERM's, say) called this on a thread that holds a lock the sender needs: the
+        queue's, in capture(), or the abort's, in shutdown(). Waiting for another thread's send would never end.
+        capture() makes the call once it lets go of the lock; shutdown() is under way already."""
+        return self._lock._is_owned() or self._abort_lock._is_owned()  # RLock's, as threading.Condition uses it
 
     def shutdown(self):
         """Stop the background thread and send everything queued, giving up after shutdown_timeout seconds.
@@ -172,15 +181,18 @@ class Vexo:
         first = self._deadline is None
         if first:
             self._deadline = time.monotonic() + self.shutdown_timeout
-            self._closing_thread = threading.get_ident()
         self._closed = True
         self._wake.set()
         if self._draining_thread == threading.get_ident():
             # on_error called shutdown() while this thread sends the queue: it can't wait for itself, so that send
-            # goes on, by this deadline. Past it no request starts, so the abort can only reach one under way. The
-            # call that set the deadline started the one timer it needs.
+            # goes on, by this deadline. Past it no request starts, so the abort can only reach one under way, or a
+            # retry wait a signal handler's call came in (it began before the deadline existed). The call that set the
+            # deadline started the one timer it needs.
             if first:
-                self._abort_after()
+                self._abort_after(action=self._abort)
+            return
+        if self._waits_for_itself():
+            self._deferred[threading.get_ident()] = self.shutdown
             return
         if self._worker.is_alive():
             self._worker.join(self._remaining())
@@ -207,14 +219,15 @@ class Vexo:
 
     def _reset_state(self):
         self._queue = []
-        # Reentrant: a signal handler that calls shutdown() or flush() runs on a thread that may hold one already.
+        # Reentrant, so that a signal handler's shutdown() as this thread's flush() begins sends the queue itself, and
+        # so that a call can tell whether its thread holds one (see _waits_for_itself).
         self._lock = threading.RLock()
         self._send_lock = threading.RLock()
         self._draining_thread = None
         # The socket of the last request, which a forked child must not abort: the parent may still be using it.
         self._socket = None
         self._aborted = None  # the socket _abort_request() shut down, or _PENDING
-        self._abort_lock = threading.RLock()
+        self._abort_lock = threading.RLock()  # reentrant so that a call can tell whether its thread holds it
         self._request_deadline = None
         self._in_flight = None  # the batch being sent, reported by whichever of _drain() and shutdown() takes it
         self._wake = threading.Event()
@@ -264,21 +277,13 @@ class Vexo:
         if size + BATCH_ENVELOPE_BYTES > MAX_BODY_BYTES:
             self._notify(VexoError("vexo: message dropped, it is larger than 5 MB"))
             return
-        entry = (message, body, size)
         with self._lock:
             # shutdown() sets _closed before it sends the queue, which it takes under this lock, so a message that
             # shutdown() overtook while this one was being built is reported here, not left in a queue nothing sends.
             closed = self._closed
             full = len(self._queue) >= self.max_queue_size
             if not closed and not full:
-                self._queue.append(entry)
-                # A signal handler on this thread can call shutdown() inside this block (the locks are reentrant, so
-                # it doesn't deadlock): once it has sent the queue, this message would be left in it. Another thread's
-                # shutdown() can't take the queue until this block ends, so it sends the message.
-                nested = self._closed and self._closing_thread == threading.get_ident()
-                if nested and self._queue and self._queue[-1] is entry:
-                    self._queue.pop()
-                    closed = True
+                self._queue.append((message, body, size))
             ready = len(self._queue) >= self.flush_at
         if closed:
             self._notify(VexoError(SHUT_DOWN))
@@ -286,6 +291,9 @@ class Vexo:
             self._notify(VexoError("vexo: the queue is full; message dropped"))
         elif ready:
             self._wake.set()
+        deferred = self._deferred.pop(threading.get_ident(), None)
+        if deferred:
+            deferred()
 
     def _run(self):
         # flush_interval 0 turns the timer off: wait until flush_at messages are queued or shutdown() runs.
@@ -342,9 +350,10 @@ class Vexo:
                 abort.cancel()
                 abort.join()  # an abort already under way ends before the worker can start a request
 
-    def _abort_after(self, deadline=None):
-        """A started timer that aborts the request in flight just after `deadline`, or None if it can't start."""
-        abort = threading.Timer(self._remaining(deadline) + ABORT_GRACE_SECONDS, self._abort_request)
+    def _abort_after(self, deadline=None, action=None):
+        """A started timer that aborts the request in flight just after `deadline`, or None if it can't start. `action`
+        defaults to _abort_request, which leaves the backoff wait alone."""
+        abort = threading.Timer(self._remaining(deadline) + ABORT_GRACE_SECONDS, action or self._abort_request)
         abort.daemon = True
         try:
             abort.start()
