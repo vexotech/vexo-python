@@ -304,6 +304,13 @@ class Vexo:
                     if self._take_in_flight() is batch:  # shutdown() hasn't reported it
                         error.batch = [message for message, _, _ in batch]
                         self._notify(error)
+                except BaseException:
+                    # A SystemExit or KeyboardInterrupt (a signal handler's, say) ends this send: the batch goes back
+                    # to the head of the queue, for shutdown() or the exit send, which resend it with the same IDs.
+                    if self._take_in_flight() is batch:
+                        with self._lock:
+                            self._queue[:0] = batch
+                    raise
                 else:
                     self._take_in_flight()
         finally:

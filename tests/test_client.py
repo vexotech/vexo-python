@@ -39,6 +39,7 @@ STALL = object()
 STALL_UNFRAMED = object()
 DRIP = object()
 LATE = object()  # the headers and part of the body, then the rest 0.6 s later
+LATE_FAILED = object()  # LATE, with the batch's first message listed in failed
 NOT_HTTP = object()
 # The client a Pool task uses: inherited through fork, or created in the child by _create_pool_client.
 _pool_client = None
@@ -147,9 +148,11 @@ class FakeApi:
                             break
                     self.close_connection = True
                     return
-                late = payload is LATE
+                late = payload is LATE or payload is LATE_FAILED
                 if payload is None or late:
-                    payload = {"success": True, "code": 200, "data": {"accepted": len(body["batch"]), "dropped": []}}
+                    failed = [{"index": 0, "reason": "retry"}] if payload is LATE_FAILED else []
+                    payload = {"success": True, "code": 200, "data": {
+                        "accepted": len(body["batch"]) - len(failed), "dropped": [], "failed": failed}}
                 data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -1387,6 +1390,50 @@ class VexoTest(unittest.TestCase):
         vexo.shutdown()
         self.assertEqual(len(self.api.requests), 1)
         self.assertEqual(self.errors, [])
+
+    def test_reports_a_failed_message_in_an_answer_that_ends_after_the_deadline_as_not_stored(self):
+        # The answer ends past the 1 s deadline, before the abort: no resend can start, so the message is reported as
+        # one the API couldn't store, not as a batch not sent.
+        vexo = self.client([(200, {}, LATE_FAILED)], delay=0.6, timeout=2, shutdown_timeout=1)
+        vexo.capture("u", "a")
+        vexo.shutdown()
+        self.assertEqual(len(self.api.requests), 1)
+        self.assertEqual([(str(e), [d["message"]["event"] for d in getattr(e, "dropped", None) or []])
+                          for e in self.errors], [("vexo: the server could not store 1 message(s): retry", ["a"])])
+
+    def test_does_not_send_a_batch_shutdown_reported_when_its_connect_ends_after_the_deadline(self):
+        # The worker's connect began before shutdown() and ends after the abort: the abort marked the request, so its
+        # socket is shut down as soon as it has one, and the batch reported as not sent isn't sent after all.
+        class SlowConnect(socket.socket):
+            def connect(self, address):
+                time.sleep(1.5)
+                super().connect(address)
+
+        with mock.patch("socket.socket", SlowConnect):
+            vexo = self.client(flush_at=1, timeout=5, shutdown_timeout=0.5)
+            vexo.capture("u", "a")
+            time.sleep(0.1)
+            vexo.shutdown()
+            vexo._worker.join(5)
+        self.assertEqual(self.api.requests, [])
+        self.assertEqual([(str(e), [m["event"] for m in e.batch]) for e in self.errors],
+                         [("vexo: shutdown deadline reached before the batch was sent", ["a"])])
+
+    def test_puts_a_batch_back_in_the_queue_when_an_exit_ends_its_send(self):
+        # A SystemExit or KeyboardInterrupt (a signal handler's, during flush(), say) ended the send: the batch was
+        # neither sent nor reported. It goes back to the head of the queue, so shutdown() sends it.
+        for exit_error in (SystemExit(0), KeyboardInterrupt()):
+            with self.subTest(type(exit_error).__name__):
+                vexo = self.client()
+                vexo.capture("u", "a")
+                vexo.capture("u", "b")
+                with mock.patch.object(vexo, "_post", side_effect=exit_error):
+                    with self.assertRaises(type(exit_error)):
+                        vexo.flush()
+                vexo.capture("u", "c")
+                vexo.shutdown()
+                self.assertEqual(self.batches(), [["a", "b", "c"]])
+                self.assertEqual(self.errors, [])
 
     def test_an_abort_that_fires_as_its_send_ends_does_not_reach_the_next_request(self):
         # The body ends at 1.2 s, just after the abort fires at the 1 s deadline (no grace), and before the abort
