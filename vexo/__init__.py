@@ -38,6 +38,7 @@ MAX_BACKOFF_SECONDS = 30.0
 # aborted, and how long a send on shutdown()'s own thread may run before its request is aborted.
 ABORT_GRACE_SECONDS = 0.5
 SHUT_DOWN = "vexo: the client is shut down; message dropped"
+_NOT_SENT = "vexo: shutdown deadline reached before the batch was sent"
 # The packages whose child processes end with os._exit, so the exit send runs as one of their finalizers.
 # multiprocess is a copy of multiprocessing that pickles with dill (pathos uses it).
 MULTIPROCESSING_PACKAGES = ("multiprocessing", "multiprocess")
@@ -211,7 +212,7 @@ class Vexo:
             # that batch now, as the process may exit next. Its request can't start after the abort.
             batch = self._take_in_flight()
             if batch is not None:
-                error = VexoError("vexo: shutdown deadline reached before the batch was sent")
+                error = VexoError(_NOT_SENT)
                 error.batch = [message for message, _, _ in batch]
                 self._notify(error)
             self._drop_queue()
@@ -401,7 +402,7 @@ class Vexo:
         last_error = None
         while True:
             if attempt and self._remaining(deadline) <= 0:
-                raise last_error or VexoError("vexo: shutdown deadline reached before the batch was sent")
+                raise last_error or VexoError(_NOT_SENT)
             try:
                 result = self._post(batch, deadline)
             except urllib.error.HTTPError as error:
@@ -484,16 +485,19 @@ class Vexo:
         self._request_deadline = deadline
         self._track(None)
         with self._opener.open(request, timeout=timeout) as response:
+            unread, cause = None, None
             try:
                 body = response.read()
             except (OSError, http.client.HTTPException) as error:
+                unread, cause = _reason(error), error
+            else:
+                # An abort at the deadline ends the read, and a body that ends when the connection closes then looks
+                # complete (SPEC C25).
+                if self._aborted_this_request():
+                    unread = "the shutdown deadline cut it off"
+            if unread is not None:
                 raise _UnreadResponse("vexo: batch sent, but its HTTP %d response couldn't be read: %s"
-                                      % (response.status, _reason(error))) from error
-            # An abort at the deadline ends the read, and a body that ends when the connection closes then looks
-            # complete (SPEC C25).
-            if self._aborted_this_request():
-                raise _UnreadResponse("vexo: batch sent, but its HTTP %d response couldn't be read: the shutdown "
-                                      "deadline cut it off" % response.status)
+                                      % (response.status, unread)) from cause
         result = _response_data(body)
         if result is None:
             raise VexoError("vexo: batch sent, but the HTTP %d response isn't the Vexo API's; check the host setting"
