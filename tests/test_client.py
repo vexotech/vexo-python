@@ -303,15 +303,17 @@ class VexoTest(unittest.TestCase):
             with self.subTest(body):
                 retry = (500, {"Retry-After": "0"}, None)
                 page = (200, {}, body)
-                vexo = self.client([page, retry, retry, page, retry, (204, {}, b"")], max_retries=1)
-                for event in ("page", "next", "again", "last", "empty"):
+                vexo = self.client([page, retry, retry, page, retry, (204, {}, b""), retry, retry], max_retries=1)
+                for event in ("page", "next", "again", "last", "empty", "after"):
                     vexo.capture("u", event)
                     vexo.flush()
 
                 # The page isn't retried. It doesn't open the circuit: "next" still gets its retry, and uses it up. Nor
-                # does it close the circuit "next" opened: "last" gets a single attempt. A 204 counts as delivered.
-                self.assertEqual(self.batches(), [["page"], ["next"], ["next"], ["again"], ["last"], ["empty"]])
-                self.assertEqual([getattr(error, "status", None) for error in self.errors], [200, 500, 200, 500])
+                # does it close the circuit "next" opened: "last" gets a single attempt. A 204 counts as delivered and
+                # closes the circuit: "after" gets its retry again.
+                self.assertEqual(self.batches(),
+                                 [["page"], ["next"], ["next"], ["again"], ["last"], ["empty"], ["after"], ["after"]])
+                self.assertEqual([getattr(error, "status", None) for error in self.errors], [200, 500, 200, 500, 500])
                 for error, event in ((self.errors[0], "page"), (self.errors[2], "again")):
                     self.assertEqual(str(error), message)
                     self.assertEqual([m["event"] for m in error.batch], [event])
