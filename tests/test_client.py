@@ -250,21 +250,26 @@ class VexoTest(unittest.TestCase):
         self.assertEqual(len(generated), 36)
 
     def test_the_loopback_only_guard_refuses_a_connection_to_a_vexo_host_before_it_is_made(self):
-        # The canary: without the guard, this would reach production. Each way a test can connect is refused with the
-        # guard's message, in this process and in a child; the attempts here are taken so that they don't fail the run.
-        message = "loopback-only guard: a test tried to connect to api.vexo.co; "
+        # The canary. The guard refuses the default host, checked directly: no test sends to it, so a guard that stops
+        # covering a way to connect can't make this test the one that reaches production. Each way a test can connect
+        # is tried with a name that can never resolve (.invalid, RFC 2606) and refused with the guard's message, in this
+        # process and in a child; the attempts here are taken so that they don't fail the run.
+        with self.assertRaisesRegex(OSError, "loopback-only guard: a test tried to connect to api.vexo.co; "):
+            loopback_only.check("api.vexo.co")
+        host = "vexo-guard-canary.invalid"
+        message = "loopback-only guard: a test tried to connect to %s; " % host
         self.errors = []
-        vexo = Vexo("test-key", host="https://api.vexo.co", flush_interval=60, max_retries=0,
+        vexo = Vexo("test-key", host="https://" + host, flush_interval=60, max_retries=0,
                     on_error=self.errors.append)
         self.addCleanup(vexo.shutdown)
         vexo.capture("u", "a")
         vexo.flush()
         self.assertEqual(len(self.errors), 1)
         self.assertIn(message, str(self.errors[0]))
-        for connect in (lambda: socket.getaddrinfo("api.vexo.co", 443),
-                        lambda: socket.create_connection(("api.vexo.co", 443), timeout=1),
-                        lambda: socket.socket().connect(("api.vexo.co", 443)),
-                        lambda: socket.socket().connect_ex(("api.vexo.co", 443))):
+        for connect in (lambda: socket.getaddrinfo(host, 443),
+                        lambda: socket.create_connection((host, 443), timeout=1),
+                        lambda: socket.socket().connect((host, 443)),
+                        lambda: socket.socket().connect_ex((host, 443))):
             with self.assertRaisesRegex(OSError, message):
                 connect()
         # Through a proxy on this machine (a closed port here), the host the request is for is refused before the
@@ -274,17 +279,17 @@ class VexoTest(unittest.TestCase):
                 os.environ.pop("no_proxy", None)
                 os.environ.pop("NO_PROXY", None)
                 self.errors = []
-                vexo = Vexo("test-key", host=scheme + "://api.vexo.co", flush_interval=60, max_retries=0,
+                vexo = Vexo("test-key", host=scheme + "://" + host, flush_interval=60, max_retries=0,
                             on_error=self.errors.append)
                 self.addCleanup(vexo.shutdown)
                 vexo.capture("u", "a")
                 vexo.flush()
                 self.assertEqual(len(self.errors), 1, scheme)
                 self.assertIn(message, str(self.errors[0]), scheme)
-        self.assertEqual(len(loopback_only.take_refused()), 7)
+        self.assertEqual(len(loopback_only.take_refused()), 8)
 
         # A child the guard refuses fails, even when it catches the error.
-        script = "import socket\ntry:\n    socket.getaddrinfo('api.vexo.co', 443)\nexcept OSError:\n    pass\n"
+        script = "import socket\ntry:\n    socket.getaddrinfo(%r, 443)\nexcept OSError:\n    pass\n" % host
         child = subprocess.run([sys.executable, "-c", script], env=dict(os.environ, PYTHONPATH=CHILD_PATH),
                                capture_output=True, text=True, timeout=30)
         self.assertEqual(child.returncode, 1, child.stderr)

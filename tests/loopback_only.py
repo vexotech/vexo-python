@@ -26,7 +26,7 @@ class LoopbackOnly(OSError):
     """A connection a test tried to make beyond this machine."""
 
 
-def _check(host):
+def check(host):
     if isinstance(host, bytes):
         host = host.decode("ascii", "replace")
     if host in LOOPBACK:
@@ -51,14 +51,14 @@ _getaddrinfo = socket.getaddrinfo
 
 def _guarded_getaddrinfo(host, *args, **kwargs):
     if host is not None:  # None: this machine's own addresses
-        _check(host)
+        check(host)
     return _getaddrinfo(host, *args, **kwargs)
 
 
 def _guarded(connect):
     def guarded(self, address):
         if self.family in (socket.AF_INET, socket.AF_INET6):  # a Unix socket's path stays on this machine
-            _check(address[0])
+            check(address[0])
         return connect(self, address)
     return guarded
 
@@ -69,12 +69,12 @@ _putrequest = http.client.HTTPConnection.putrequest
 
 def _guarded_set_tunnel(self, *args, **kwargs):
     _set_tunnel(self, *args, **kwargs)
-    _check(self._tunnel_host)  # as set_tunnel parsed it: without a port or brackets
+    check(self._tunnel_host)  # as set_tunnel parsed it: without a port or brackets
 
 
 def _guarded_putrequest(self, method, url, *args, **kwargs):
     if "://" in url:  # a request through an HTTP proxy names the host it is for
-        _check(urllib.parse.urlsplit(url).hostname)
+        check(urllib.parse.urlsplit(url).hostname)
     return _putrequest(self, method, url, *args, **kwargs)
 
 
