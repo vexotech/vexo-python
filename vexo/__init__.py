@@ -333,7 +333,7 @@ class Vexo:
         except BaseException:
             # A SystemExit or KeyboardInterrupt (a signal handler's, say) ends the drain: the batch in flight, unless
             # shutdown() reported it, goes back to the head of the queue, for shutdown() or the exit send, which resend
-            # it with the same IDs. An exit as it leaves the queue can leave some of it there: that part stays put.
+            # it with the same IDs. An exit as it leaves the queue can leave it there too: then it stays put.
             batch = self._take_in_flight()
             if batch is not None:
                 with self._lock:

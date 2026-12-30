@@ -98,7 +98,7 @@ Sends everything queued, blocking until the queue is empty. Called from `on_erro
 
 ### `vexo.shutdown()`
 
-Stops the background thread and sends everything queued, for up to `shutdown_timeout` seconds. Called from `on_error` while that thread is sending, it returns at once, and the send in progress goes on, by that deadline. A signal handler (for `SIGTERM`, say) can call it, or `flush()`: when the signal lands while the client is at work on that thread, the call doesn't wait for that work, which makes the call when it ends or goes on by the deadline.
+Stops the background thread and sends everything queued, for up to `shutdown_timeout` seconds. Called from `on_error` while that thread is sending, it returns at once, and the send in progress goes on, by that deadline. To send the queue when the process gets a signal such as `SIGTERM`, have the handler exit, for example `signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))`: the client then shuts down at exit, and sends a batch the exit caught mid-send, which goes back to the queue first. Don't call `shutdown()` or `flush()` from the handler itself: Python's `threading.Event` and `Timer` aren't reentrant from a signal handler, so the call can hang when the signal lands while the client is using one on that thread. The SDK installs no signal handler of its own.
 
 ## Errors and dropped messages
 
