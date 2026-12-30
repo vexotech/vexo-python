@@ -99,10 +99,14 @@ class Vexo:
         # imports the main module. This call adds one for a client created after that, as in a Pool initializer. A
         # spawn child ends with sys.exit, so its atexit hook shuts the client down in any case.
         self._exit_sends = set()
+        self._register_exit_sends()
         # atexit shuts the client down at exit in the usual order: before the exit hooks registered earlier, such as
         # one that closes what on_error writes to. A forked child (gunicorn) that ends with sys.exit runs it too.
+        # Registered after the exit sends, whose import of a package's util adds that package's exit hook, which
+        # runs its finalizers (a Queue's close, say): the client shuts down before it. A package imported after the
+        # client registers its hook later, so its finalizers run first; moving this hook then would move it ahead of
+        # the app's own hooks registered after the client, which may capture at exit.
         atexit.register(self.shutdown)
-        self._register_exit_sends()
         if hasattr(os, "register_at_fork"):
             # A package imported after the client was created gets the exit send before it forks a child. A forked
             # child gets its own thread and locks; the parent keeps sending what it queued before the fork.
@@ -122,12 +126,6 @@ class Vexo:
             if in_child:
                 _shutdown_at_exit(self, util)
             util.register_after_fork(self, functools.partial(_shutdown_at_exit, util=util))
-            # The package's util registers an exit hook as it's imported, which runs the package's finalizers (a
-            # Queue's close, say): registered again after it, the client shuts down first. This runs as the client
-            # is created and before each fork, so a package imported later in a process that never forks keeps
-            # its hook first.
-            atexit.unregister(self.shutdown)
-            atexit.register(self.shutdown)
 
     def capture(self, distinct_id, event, properties=None, timestamp=None, message_id=None):
         """Queue an event. `timestamp` (datetime, ISO 8601 string or epoch ms) defaults to now.
