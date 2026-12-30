@@ -1440,6 +1440,34 @@ class VexoTest(unittest.TestCase):
                 self.assertEqual(self.batches(), [["a", "b", "c"]])
                 self.assertEqual(self.errors, [])
 
+    def test_an_exit_as_a_batch_leaves_the_queue_puts_it_back_once(self):
+        # A SystemExit or KeyboardInterrupt (a signal handler's, say) can land between the two steps that move a batch
+        # from the queue to the send. Taken off the queue first, the batch was lost without a report. Now it's marked
+        # in flight first, so an exit before it leaves the queue leaves it in both, and only one copy goes back. An
+        # exit that the queue's del raises lands between the steps.
+        for case in ("after it leaves the queue", "before it leaves the queue"):
+            with self.subTest(case):
+                vexo = self.client()
+                vexo.capture("u", "a")
+                vexo.capture("u", "b")
+
+                class Queue(list):
+                    interrupted = False
+
+                    def __delitem__(self, index):
+                        if case.startswith("after") or Queue.interrupted:
+                            list.__delitem__(self, index)
+                        if not Queue.interrupted:
+                            Queue.interrupted = True
+                            raise KeyboardInterrupt
+
+                vexo._queue = Queue(vexo._queue)
+                with self.assertRaises(KeyboardInterrupt):
+                    vexo.flush()
+                self.assertEqual([message["event"] for message, _, _ in vexo._queue], ["a", "b"])
+                vexo.flush()
+                self.assertEqual((self.batches(), self.errors), ([["a", "b"]], []))
+
     def test_does_not_put_back_a_batch_shutdown_reported_when_an_exit_then_ends_its_send(self):
         # shutdown() gave up on the send and reported the batch; the exit that ends the send later leaves it out of
         # the queue, where it would be reported again.

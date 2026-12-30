@@ -330,15 +330,18 @@ class Vexo:
                     if self._take_in_flight() is batch:  # shutdown() hasn't reported it
                         error.batch = [message for message, _, _ in batch]
                         self._notify(error)
-                except BaseException:
-                    # A SystemExit or KeyboardInterrupt (a signal handler's, say) ends this send: the batch goes back
-                    # to the head of the queue, for shutdown() or the exit send, which resend it with the same IDs.
-                    if self._take_in_flight() is batch:
-                        with self._lock:
-                            self._queue[:0] = batch
-                    raise
                 else:
                     self._take_in_flight()
+        except BaseException:
+            # A SystemExit or KeyboardInterrupt (a signal handler's, say) ends the drain: the batch in flight, unless
+            # shutdown() reported it, goes back to the head of the queue, for shutdown() or the exit send, which resend
+            # it with the same IDs. An exit as it leaves the queue can leave some of it there: that part stays put.
+            batch = self._take_in_flight()
+            if batch is not None:
+                with self._lock:
+                    queued = set(map(id, self._queue))
+                    self._queue[:0] = [entry for entry in batch if id(entry) not in queued]
+            raise
         finally:
             self._draining_thread = None
 
@@ -377,9 +380,11 @@ class Vexo:
                 size += self._queue[count][2]
                 count += 1
             batch = self._queue[:count]
-            del self._queue[:count]
+            # In flight before it leaves the queue, so that an exit (a signal handler's) between the steps leaves it
+            # in both, not in neither.
             with self._abort_lock:
                 self._in_flight = batch or None
+            del self._queue[:count]
         return batch
 
     def _drop_queue(self, limit=None):
