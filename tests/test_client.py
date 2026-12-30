@@ -1440,6 +1440,19 @@ class VexoTest(unittest.TestCase):
                 self.assertEqual(self.batches(), [["a", "b", "c"]])
                 self.assertEqual(self.errors, [])
 
+    def test_the_exit_sends_abort_leaves_later_retries_their_backoff(self):
+        # The exit send leaves the client open, so its deadline's abort ends only the request: one that ended the
+        # backoff wait too would leave every later retry in the process without one.
+        vexo = self.client([(200, {}, DRIP), (503, {}, None), (503, {}, None)], timeout=2, shutdown_timeout=0.3,
+                           max_retries=1)
+        vexo.capture("u", "a")
+        vexo._send_queue_by_deadline()  # its abort ends the dripping response
+        vexo.capture("u", "b")
+        started = time.monotonic()
+        vexo.flush()
+        self.assertGreaterEqual(time.monotonic() - started, 0.5)  # the shortest backoff
+        self.assertEqual(len(self.api.requests), 3)
+
     def test_an_exit_as_a_batch_leaves_the_queue_puts_it_back_once(self):
         # A SystemExit or KeyboardInterrupt (a signal handler's, say) can land between the two steps that move a batch
         # from the queue to the send. Taken off the queue first, the batch was lost without a report. Now it's marked
