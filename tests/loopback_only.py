@@ -8,7 +8,8 @@ name before it is looked up, which covers socket.create_connection and urllib; s
 refuse an address, or a name that connect would look up itself. Through a proxy (https_proxy or http_proxy pointing at
 this machine, say), those see only the proxy, so http.client's set_tunnel refuses the host a CONNECT would ask for, and
 putrequest the host of an absolute URL, both before anything is sent. Each refused attempt is written to stderr at
-once, and fails the run when the process exits, unless the canary test took it.
+once, and fails the run when the process exits, unless the canary test took it. A forked multiprocessing child ends
+with os._exit, which skips that check: its attempt is still refused, and shows only on stderr.
 """
 import atexit
 import http.client

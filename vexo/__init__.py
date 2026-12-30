@@ -311,8 +311,9 @@ class Vexo:
 
     def _drain_by_deadline(self, deadline=None, limit=None):
         """_drain() on this thread, and abort its request in flight just after the deadline: `timeout` bounds each
-        network operation, so a response that keeps arriving would outlast it. A request whose operation times out at
-        the deadline (each one's timeout is capped there) reports that timeout first."""
+        network operation, so a response that keeps arriving would outlast it. Each operation's timeout is capped at the
+        time left when its request started, so a later one can run past the deadline until the abort ends it; a request
+        whose operation times out at the deadline reports that timeout first."""
         abort = self._abort_after(deadline)
         try:
             self._drain(deadline, limit)
@@ -429,9 +430,10 @@ class Vexo:
                         # The API answered: shutdown() can't report the batch as not sent while on_error runs.
                         self._in_flight = None
                 self._report(dropped, "the server dropped")
+                # A failed entry with no index in the batch can't be resent, so it's reported now.
+                self._report(could_not_store if not resend else [pair for pair in could_not_store if pair[0] is None],
+                             "the server could not store")
                 if not resend:
-                    if failed:
-                        self._report(could_not_store, "the server could not store")
                     return
                 last_error = None
                 self._sleep(_backoff(attempt), deadline)

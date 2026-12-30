@@ -328,7 +328,8 @@ class VexoTest(unittest.TestCase):
 
     def test_reads_dropped_and_failed_entries_it_cannot_use_without_losing_the_batch(self):
         # An entry without a reason, or without an index in the batch, made the report raise after the batch had left
-        # flight: it was neither resent nor reported. A negative index named a message from the end of the batch.
+        # flight: it was neither resent nor reported. A negative index named a message from the end of the batch. A
+        # failed entry with no index in the batch can't be resent: it's reported at once.
         data = {"accepted": 0, "dropped": [{"index": 0}, "junk", {"index": "1", "reason": "r"}],
                 "failed": [{"index": 1, "reason": "retry"}, {"reason": "no index"},
                            {"index": -2, "reason": "negative"}]}
@@ -339,7 +340,31 @@ class VexoTest(unittest.TestCase):
 
         self.assertEqual(self.batches(), [["a", "b"], ["b"]])
         reports = [[(d["message"] and d["message"]["event"], d["reason"]) for d in e.dropped] for e in self.errors]
-        self.assertEqual(reports, [[("a", None), (None, None), (None, "r")]])
+        self.assertEqual(reports, [[("a", None), (None, None), (None, "r")], [(None, "no index"), (None, "negative")]])
+        self.assertEqual([str(e) for e in self.errors][1:], ["vexo: the server could not store 2 message(s): no index"])
+
+    def test_reports_a_batch_once_when_the_api_answers_after_shutdown_gave_up_on_it(self):
+        # shutdown() reported the batch as not sent; the API's answer that comes later adds no second report.
+        posting = threading.Event()
+        answer = threading.Event()
+
+        def post(batch, deadline=None):
+            posting.set()
+            answer.wait(5)
+            return {"accepted": 0, "dropped": [{"index": 0, "reason": "too big"}]}
+
+        vexo = self.client(flush_interval=60, shutdown_timeout=0.3)
+        with mock.patch.object(vexo, "_post", side_effect=post):
+            vexo.capture("u", "a")
+            sender = threading.Thread(target=vexo.flush)
+            sender.start()
+            self.assertTrue(posting.wait(5))
+            vexo.shutdown()
+            answer.set()
+            sender.join(5)
+
+        self.assertEqual([(str(e), [m["event"] for m in getattr(e, "batch", None) or []]) for e in self.errors],
+                         [("vexo: shutdown deadline reached before the batch was sent", ["a"])])
 
     def test_keeps_failed_messages_in_flight_while_on_error_handles_what_the_api_dropped(self):
         # A slow on_error (a call to an error tracker, say) runs past the shutdown deadline: shutdown() reports the
