@@ -5,14 +5,18 @@ did again.
 The tests package imports this first. A forked or spawned child process has it too, and a child that a test starts with
 subprocess loads it through tests/child_site/sitecustomize.py on its PYTHONPATH. socket.getaddrinfo refuses a host
 name before it is looked up, which covers socket.create_connection and urllib; socket.socket.connect and connect_ex
-refuse an address, or a name that connect would look up itself. Each refused attempt is written to stderr at once, and
-fails the run when the process exits, unless the canary test took it.
+refuse an address, or a name that connect would look up itself. Through a proxy (https_proxy or http_proxy pointing at
+this machine, say), those see only the proxy, so http.client's set_tunnel refuses the host a CONNECT would ask for, and
+putrequest the host of an absolute URL, both before anything is sent. Each refused attempt is written to stderr at
+once, and fails the run when the process exits, unless the canary test took it.
 """
 import atexit
+import http.client
 import os
 import socket
 import sys
 import traceback
+import urllib.parse
 
 LOOPBACK = {"127.0.0.1", "::1", "localhost"}
 _refused = []
@@ -59,9 +63,26 @@ def _guarded(connect):
     return guarded
 
 
+_set_tunnel = http.client.HTTPConnection.set_tunnel
+_putrequest = http.client.HTTPConnection.putrequest
+
+
+def _guarded_set_tunnel(self, *args, **kwargs):
+    _set_tunnel(self, *args, **kwargs)
+    _check(self._tunnel_host)  # as set_tunnel parsed it: without a port or brackets
+
+
+def _guarded_putrequest(self, method, url, *args, **kwargs):
+    if "://" in url:  # a request through an HTTP proxy names the host it is for
+        _check(urllib.parse.urlsplit(url).hostname)
+    return _putrequest(self, method, url, *args, **kwargs)
+
+
 socket.getaddrinfo = _guarded_getaddrinfo
 socket.socket.connect = _guarded(socket.socket.connect)
 socket.socket.connect_ex = _guarded(socket.socket.connect_ex)
+http.client.HTTPConnection.set_tunnel = _guarded_set_tunnel
+http.client.HTTPConnection.putrequest = _guarded_putrequest
 
 
 @atexit.register

@@ -267,7 +267,21 @@ class VexoTest(unittest.TestCase):
                         lambda: socket.socket().connect_ex(("api.vexo.co", 443))):
             with self.assertRaisesRegex(OSError, message):
                 connect()
-        self.assertEqual(len(loopback_only.take_refused()), 5)
+        # Through a proxy on this machine (a closed port here), the host the request is for is refused before the
+        # proxy is asked for it: by CONNECT for https, by an absolute URL for http.
+        for scheme in ("https", "http"):
+            with mock.patch.dict(os.environ, {scheme + "_proxy": "http://127.0.0.1:9"}):
+                os.environ.pop("no_proxy", None)
+                os.environ.pop("NO_PROXY", None)
+                self.errors = []
+                vexo = Vexo("test-key", host=scheme + "://api.vexo.co", flush_interval=60, max_retries=0,
+                            on_error=self.errors.append)
+                self.addCleanup(vexo.shutdown)
+                vexo.capture("u", "a")
+                vexo.flush()
+                self.assertEqual(len(self.errors), 1, scheme)
+                self.assertIn(message, str(self.errors[0]), scheme)
+        self.assertEqual(len(loopback_only.take_refused()), 7)
 
         # A child the guard refuses fails, even when it catches the error.
         script = "import socket\ntry:\n    socket.getaddrinfo('api.vexo.co', 443)\nexcept OSError:\n    pass\n"
@@ -1419,7 +1433,7 @@ class VexoTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"https_proxy": "http://127.0.0.1:%d" % silent.getsockname()[1]}):
             os.environ.pop("no_proxy", None)
             os.environ.pop("NO_PROXY", None)
-            vexo = Vexo("test-key", host="https://api.example.test", flush_at=1, timeout=30, shutdown_timeout=0.5,
+            vexo = Vexo("test-key", host="https://localhost:9", flush_at=1, timeout=30, shutdown_timeout=0.5,
                         on_error=self.errors.append)
             self.addCleanup(vexo.shutdown)
             vexo.capture("u", "a")
